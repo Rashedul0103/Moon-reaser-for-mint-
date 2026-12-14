@@ -1,0 +1,6 @@
+{
+  "name": "MintDeb Studio",
+  "description": "Build and package installable .deb desktop and CLI applications for Linux Mint directly in your browser.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

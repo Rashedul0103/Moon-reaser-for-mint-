@@ -1,0 +1,78 @@
+name: Build Mint Moon Reader .deb
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build-deb:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: mint-22
+          - os: ubuntu-22.04
+            target: mint-21
+    runs-on: ${{ matrix.os }}
+    env:
+      DEBIAN_FRONTEND: noninteractive
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo crates & target artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            mint-moon-reader-rs-src/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('src/data/rustCoreModules.ts', 'src/data/*.ts') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Generate build-mint-moon-reader-rs.sh from TypeScript sources
+        run: |
+          npm install --no-audit --no-fund --no-save tsx fflate
+          cat << 'EOF' > ./gen-build.mts
+          import { writeFileSync } from 'node:fs';
+          import { MINT_TEMPLATES } from './src/data/mintTemplates';
+          import { generateRustDebBuildScript } from './src/lib/debBuilder';
+
+          const tpl = MINT_TEMPLATES.find((t) => t.id === 'moon-reader-rust');
+          if (!tpl) throw new Error('moon-reader-rust template not found');
+          writeFileSync('build-mint-moon-reader-rs.sh', generateRustDebBuildScript(tpl.create()), { mode: 0o755 });
+          EOF
+          npx tsx ./gen-build.mts
+          rm -f ./gen-build.mts
+
+      - name: Enable Universe (Ubuntu 22.04) & verify script syntax
+        run: |
+          sudo add-apt-repository -y universe || true
+          bash -n ./build-mint-moon-reader-rs.sh
+
+      - name: Compile Rust binary & package .deb
+        run: ./build-mint-moon-reader-rs.sh
+
+      - name: Inspect built .deb archive
+        run: |
+          dpkg -I mint-moon-reader-rs_*.deb
+          dpkg -c mint-moon-reader-rs_*.deb | head -n 40
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mint-moon-reader-rs-${{ matrix.target }}
+          path: mint-moon-reader-rs_*.deb

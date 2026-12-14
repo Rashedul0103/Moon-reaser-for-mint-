@@ -130,7 +130,6 @@ pub fn load_book(path: &Path, pdf_password: Option<&str>) -> Result<LoadedBook, 
 
 fn strip_html_to_text(raw: &str) -> String {
     let mut reader = Reader::from_str(raw);
-    reader.trim_text(false);
     let mut buf = Vec::new();
     let mut out = String::new();
     let mut skip_depth = 0usize;

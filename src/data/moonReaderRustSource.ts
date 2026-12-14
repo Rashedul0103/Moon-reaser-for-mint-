@@ -193,7 +193,8 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     header.pack_start(&wifi_btn);
 
     let fullscreen_btn = gtk::Button::with_label("Fullscreen");
-    let options_btn = gtk::MenuButton::with_label("Aa Options");
+    let options_btn = gtk::MenuButton::new();
+    options_btn.set_label("Aa Options");
     let ai_cfg_btn = gtk::Button::with_label("AI APIs");
     let replace_btn = gtk::Button::with_label("Rules");
     let view_toggle_btn = gtk::Button::with_label("List/Grid");
@@ -214,9 +215,9 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     // =========================================================================
     // SHELF WORKSPACE + OPDS + CLOUD/WEBDAV PROPFIND + .MREXPT/.MRPRO SYNC
     // =========================================================================
-    let shelf_outer = gtk::Box::new(gtk::Orientation::HORIZONTAL, 0);
+    let shelf_outer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
 
-    let shelf_drawer = gtk::Box::new(gtk::Orientation::VERTICAL, 4);
+    let shelf_drawer = gtk::Box::new(gtk::Orientation::Vertical, 4);
     shelf_drawer.set_widget_name("moon-drawer");
     shelf_drawer.set_size_request(230, -1);
     shelf_drawer.set_border_width(10);
@@ -240,8 +241,8 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     }
     shelf_outer.pack_start(&shelf_drawer, false, false, 0);
 
-    let shelf_right = gtk::Box::new(gtk::Orientation::VERTICAL, 0);
-    let shelf_search_bar = gtk::Box::new(gtk::Orientation::HORIZONTAL, 10);
+    let shelf_right = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let shelf_search_bar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     shelf_search_bar.set_border_width(12);
     let shelf_search = gtk::SearchEntry::new();
     shelf_search.set_placeholder_text(Some("Search My Shelf by title, author, or format (EPUB/PDF/DOCX/MOBI/CBZ)..."));
@@ -266,9 +267,9 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     shelf_stack.add_named(&shelf_scroll, "books");
 
     // OPDS Net Library
-    let opds_box = gtk::Box::new(gtk::Orientation::VERTICAL, 10);
+    let opds_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
     opds_box.set_border_width(16);
-    let opds_bar = gtk::Box::new(gtk::Orientation::HORIZONTAL, 8);
+    let opds_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let opds_url_entry = gtk::Entry::new();
     opds_url_entry.set_text("https://standardebooks.org/feeds/opds/all");
     opds_url_entry.set_hexpand(true);
@@ -286,7 +287,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
 
     // Cloud Sync + WebDAV PROPFIND + .mrexpt/.mrpro Android Import
     let sync_scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
-    let sync_box = gtk::Box::new(gtk::Orientation::VERTICAL, 10);
+    let sync_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
     sync_box.set_border_width(20);
 
     let sync_title = gtk::Label::new(None);
@@ -294,7 +295,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     sync_title.set_xalign(0.0);
     sync_box.pack_start(&sync_title, false, false, 0);
 
-    let po_row = gtk::Box::new(gtk::Orientation::HORIZONTAL, 8);
+    let po_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     po_row.pack_start(&gtk::Label::new(Some("Android .po Cloud Path:")), false, false, 0);
     let sync_po_entry = gtk::Entry::new();
     sync_po_entry.set_text(&store.settings.android_po_dir);
@@ -308,7 +309,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     po_row.pack_start(&keyring_chk, false, false, 4);
     sync_box.pack_start(&po_row, false, false, 2);
 
-    let oauth_row = gtk::Box::new(gtk::Orientation::HORIZONTAL, 8);
+    let oauth_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let connect_gdrive_btn = gtk::Button::with_label("Connect Google Drive");
     let connect_dropbox_btn = gtk::Button::with_label("Connect Dropbox");
     let detect_remotes_btn = gtk::Button::with_label("Detect Remotes");
@@ -342,7 +343,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     dav_grid.attach(&webdav_pass_entry, 3, 1, 1, 1);
     sync_box.pack_start(&dav_grid, false, false, 0);
 
-    let dav_btns = gtk::Box::new(gtk::Orientation::HORIZONTAL, 8);
+    let dav_btns = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let sync_webdav_btn = gtk::Button::with_label("Sync Direct WebDAV + Android .po");
     let browse_dav_btn = gtk::Button::with_label("Browse WebDAV Folder (PROPFIND)");
     let import_mrexpt_btn = gtk::Button::with_label("Import .mrexpt / .mrpro / mrbooks.db");
@@ -357,7 +358,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     webdav_scroll.add(&webdav_list);
     sync_box.pack_start(&webdav_scroll, false, false, 2);
 
-    let folder_row = gtk::Box::new(gtk::Orientation::HORIZONTAL, 8);
+    let folder_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     folder_row.pack_start(&gtk::Label::new(Some("Local Sync Folder:")), false, false, 0);
     let sync_folder_entry = gtk::Entry::new();
     sync_folder_entry.set_text(&store.settings.sync_folder);
@@ -388,10 +389,10 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     // =========================================================================
     // READER VIEW (WebKit2GTK CSS/HTML5 + MuPDF PDF Annotations + AI/StarDict)
     // =========================================================================
-    let reader_outer = gtk::Box::new(gtk::Orientation::VERTICAL, 0);
+    let reader_outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
 
     let search_bar = gtk::SearchBar::new();
-    let find_box = gtk::Box::new(gtk::Orientation::HORIZONTAL, 6);
+    let find_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let find_entry = gtk::SearchEntry::new();
     find_entry.set_placeholder_text(Some("Search full book / PDF..."));
     let find_next_btn = gtk::Button::with_label("Find Next");
@@ -403,7 +404,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     reader_outer.pack_start(&search_bar, false, false, 0);
 
     // PDF Pro Toolbar (Outlines, Reflow, Auto-Crop, Ink, Shapes, Stamps, Sticky Notes, Export PDF)
-    let pdf_bar = gtk::Box::new(gtk::Orientation::HORIZONTAL, 6);
+    let pdf_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     pdf_bar.set_border_width(6);
     let pdf_crop_chk = gtk::ToggleButton::with_label("Auto-Crop");
     pdf_crop_chk.set_active(store.settings.pdf_auto_crop);
@@ -451,7 +452,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     reader_outer.pack_start(&pdf_bar, false, false, 0);
 
     // Selection Highlight + Style + Quote Card + Offline StarDict + Translate + AI Bar
-    let hl_bar = gtk::Box::new(gtk::Orientation::HORIZONTAL, 6);
+    let hl_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     hl_bar.set_border_width(6);
     let hl_style_combo = gtk::ComboBoxText::new();
     for (id, lbl) in [("highlight", "Highlight"), ("underline", "Underline"), ("wavy", "Wavy"), ("strike", "Strike")] {
@@ -480,7 +481,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     hl_bar.pack_end(&dict_btn, false, false, 0);
     reader_outer.pack_start(&hl_bar, false, false, 0);
 
-    let paned = gtk::Paned::new(gtk::Orientation::HORIZONTAL);
+    let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
     paned.set_position(260);
 
     let sidebar_nb = gtk::Notebook::new();
@@ -505,7 +506,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     bm_scroll.add(&bm_list);
     sidebar_nb.append_page(&bm_scroll, Some(&gtk::Label::new(Some("Bookmarks"))));
 
-    let hl_box = gtk::Box::new(gtk::Orientation::VERTICAL, 4);
+    let hl_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
     let hl_list = gtk::ListBox::new();
     hl_list.set_selection_mode(gtk::SelectionMode::None);
     let hl_scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
@@ -524,11 +525,11 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     paned.pack2(&webview, true, false);
     reader_outer.pack_start(&paned, true, true, 0);
 
-    let bottom_dock = gtk::Box::new(gtk::Orientation::VERTICAL, 4);
+    let bottom_dock = gtk::Box::new(gtk::Orientation::Vertical, 4);
     bottom_dock.set_widget_name("moon-bottom-dock");
     bottom_dock.set_border_width(8);
 
-    let scrubber_row = gtk::Box::new(gtk::Orientation::HORIZONTAL, 8);
+    let scrubber_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let prev_chap_btn = gtk::Button::with_label("⏮");
     let scrubber = gtk::Scale::with_range(gtk::Orientation::Horizontal, 1.0, 100.0, 1.0);
     scrubber.set_draw_value(false);
@@ -539,7 +540,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     scrubber_row.pack_start(&next_chap_btn, false, false, 0);
     bottom_dock.pack_start(&scrubber_row, false, false, 0);
 
-    let dock_actions = gtk::Box::new(gtk::Orientation::HORIZONTAL, 6);
+    let dock_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let back_shelf_btn = gtk::Button::with_label("My Shelf");
     let toc_dock_btn = gtk::Button::with_label("Contents");
     let day_night_btn = gtk::Button::with_label("Night / Day");
@@ -559,7 +560,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     bottom_dock.pack_start(&dock_actions, false, false, 0);
     reader_outer.pack_start(&bottom_dock, false, false, 0);
 
-    let status_bar = gtk::Box::new(gtk::Orientation::HORIZONTAL, 10);
+    let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     status_bar.set_widget_name("moon-status-bar");
     status_bar.set_border_width(5);
     let status_label = gtk::Label::new(Some("Tap left/right to turn page · Tap center to toggle HUD"));
@@ -917,7 +918,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
                     Ok(items) => {
                         if items.is_empty() { list.add(&gtk::Label::new(Some("Folder is empty."))); }
                         for it in items {
-                            let row_box = gtk::Box::new(gtk::Orientation::HORIZONTAL, 8);
+                            let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
                             row_box.set_margin_start(6); row_box.set_margin_end(6);
                             row_box.set_margin_top(4); row_box.set_margin_bottom(4);
                             let lbl = gtk::Label::new(Some(&format!("{} {}", if it.is_dir { "📁" } else { "📄" }, it.name)));
@@ -1361,7 +1362,7 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
 
     row += 1;
     grid.attach(&gtk::Label::new(Some("Custom Bg Image & Opacity %")), 0, row, 1, 1);
-    let tex_row = gtk::Box::new(gtk::Orientation::HORIZONTAL, 4);
+    let tex_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let pick_bg_btn = gtk::Button::with_label("Pick Image");
     {
         let st = Rc::clone(state); let tc = tex_combo.clone();
@@ -1387,7 +1388,7 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
 
     row += 1;
     grid.attach(&gtk::Label::new(Some("Custom Bg / Text Hex")), 0, row, 1, 1);
-    let custom_box = gtk::Box::new(gtk::Orientation::HORIZONTAL, 4);
+    let custom_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let bg_entry = gtk::Entry::new(); bg_entry.set_width_chars(8); bg_entry.set_text(&settings.custom_bg);
     let fg_entry = gtk::Entry::new(); fg_entry.set_width_chars(8); fg_entry.set_text(&settings.custom_fg);
     let apply_custom_btn = gtk::Button::with_label("Use");
@@ -1403,7 +1404,7 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
 
     row += 1;
     grid.attach(&gtk::Label::new(Some("Blue Light / Brightness %")), 0, row, 1, 1);
-    let eye_box = gtk::Box::new(gtk::Orientation::HORIZONTAL, 4);
+    let eye_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let bl_sp = gtk::SpinButton::with_range(0.0, 75.0, 5.0); bl_sp.set_value(settings.blue_light_filter as f64);
     let bright_sp = gtk::SpinButton::with_range(35.0, 100.0, 5.0); bright_sp.set_value(settings.brightness as f64);
     { let st = Rc::clone(state); bl_sp.connect_value_changed(move |sp| { { let mut s = st.borrow_mut(); s.store.settings.blue_light_filter = sp.value() as i32; s.store.save(); } apply_reader_styles(&st); reload_active_chapter(&st); }); }
@@ -1413,7 +1414,7 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
 
     row += 1;
     grid.attach(&gtk::Label::new(Some("Font Family / Custom .ttf")), 0, row, 1, 1);
-    let fbox = gtk::Box::new(gtk::Orientation::HORIZONTAL, 4);
+    let fbox = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let font_combo = gtk::ComboBoxText::new();
     for f in ["Serif", "Sans", "Georgia", "Liberation Serif", "Ubuntu", "Monospace"] { font_combo.append(Some(f), f); }
     font_combo.set_active_id(Some(&settings.font_family));
@@ -1438,7 +1439,7 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
 
     row += 1;
     grid.attach(&gtk::Label::new(Some("Size / Line Space / Margin")), 0, row, 1, 1);
-    let typo_box = gtk::Box::new(gtk::Orientation::HORIZONTAL, 4);
+    let typo_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let fsize = gtk::SpinButton::with_range(12.0, 38.0, 1.0); fsize.set_value(settings.font_size as f64);
     let lspace = gtk::SpinButton::with_range(0.0, 24.0, 2.0); lspace.set_value(settings.line_spacing as f64);
     let margin_sp = gtk::SpinButton::with_range(16.0, 160.0, 4.0); margin_sp.set_value(settings.margin_px as f64);
@@ -1450,7 +1451,7 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
 
     row += 1;
     grid.attach(&gtk::Label::new(Some("Alignment & Animation")), 0, row, 1, 1);
-    let aa_box = gtk::Box::new(gtk::Orientation::HORIZONTAL, 4);
+    let aa_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let just_combo = gtk::ComboBoxText::new();
     just_combo.append(Some("justify"), "Justify"); just_combo.append(Some("left"), "Left");
     just_combo.set_active_id(Some(if settings.justify == "left" { "left" } else { "justify" }));
@@ -1464,7 +1465,7 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
 
     row += 1;
     grid.attach(&gtk::Label::new(Some("TTS Sleep (mins) / Rate")), 0, row, 1, 1);
-    let tts_box = gtk::Box::new(gtk::Orientation::HORIZONTAL, 4);
+    let tts_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let sleep_sp = gtk::SpinButton::with_range(0.0, 180.0, 15.0); sleep_sp.set_value(settings.tts_sleep_mins as f64);
     let tts_r = gtk::SpinButton::with_range(-50.0, 50.0, 10.0); tts_r.set_value(settings.tts_rate as f64);
     { let st = Rc::clone(state); sleep_sp.connect_value_changed(move |sp| { let mut s = st.borrow_mut(); s.store.settings.tts_sleep_mins = sp.value() as i32; s.store.save(); }); }
@@ -1474,7 +1475,7 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
 
     row += 1;
     grid.attach(&gtk::Label::new(Some("Translate Lang / Rest (m)")), 0, row, 1, 1);
-    let tr_box = gtk::Box::new(gtk::Orientation::HORIZONTAL, 4);
+    let tr_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let lang_e = gtk::Entry::new(); lang_e.set_width_chars(5); lang_e.set_text(&settings.translate_lang);
     { let st = Rc::clone(state); lang_e.connect_changed(move |e| { let mut s = st.borrow_mut(); s.store.settings.translate_lang = e.text().trim().to_string(); s.store.save(); }); }
     let rest_sp = gtk::SpinButton::with_range(0.0, 120.0, 15.0); rest_sp.set_value(settings.rest_reminder_mins as f64);
@@ -1680,7 +1681,7 @@ fn populate_ai_providers_list(lb: &gtk::ListBox, state: &Rc<RefCell<AppState>>) 
         (s.store.settings.ai_providers.clone(), s.store.settings.active_ai_provider_id.clone())
     };
     for p in provs {
-        let row = gtk::Box::new(gtk::Orientation::HORIZONTAL, 8);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row.set_border_width(6);
         let mark = if p.id == active_id { "★ [ACTIVE] " } else { "" };
         let lbl = gtk::Label::new(Some(&format!("{}{} ({} · {})", mark, p.name, p.kind, p.model)));
@@ -1721,10 +1722,10 @@ fn open_rules_dialog(state: &Rc<RefCell<AppState>>) {
     let nb = gtk::Notebook::new();
 
     // Tab 1: Text Replace Rules
-    let tb1 = gtk::Box::new(gtk::Orientation::VERTICAL, 6);
+    let tb1 = gtk::Box::new(gtk::Orientation::Vertical, 6);
     let lb1 = gtk::ListBox::new();
     let sc1 = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE); sc1.set_vexpand(true); sc1.add(&lb1);
-    let r1 = gtk::Box::new(gtk::Orientation::HORIZONTAL, 6);
+    let r1 = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let f1 = gtk::Entry::new(); f1.set_placeholder_text(Some("Find text..."));
     let p1 = gtk::Entry::new(); p1.set_placeholder_text(Some("Replace with..."));
     let b1 = gtk::Button::with_label("Add");
@@ -1733,10 +1734,10 @@ fn open_rules_dialog(state: &Rc<RefCell<AppState>>) {
     nb.append_page(&tb1, Some(&gtk::Label::new(Some("Text Replacement"))));
 
     // Tab 2: TTS Regex Skip / Pronunciation Rules
-    let tb2 = gtk::Box::new(gtk::Orientation::VERTICAL, 6);
+    let tb2 = gtk::Box::new(gtk::Orientation::Vertical, 6);
     let lb2 = gtk::ListBox::new();
     let sc2 = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE); sc2.set_vexpand(true); sc2.add(&lb2);
-    let r2 = gtk::Box::new(gtk::Orientation::HORIZONTAL, 6);
+    let r2 = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let f2 = gtk::Entry::new(); f2.set_placeholder_text(Some("Regex (e.g. \\\\[[0-9]+\\\\] to skip [1])"));
     let p2 = gtk::Entry::new(); p2.set_placeholder_text(Some("Speak as (blank = skip)"));
     let b2 = gtk::Button::with_label("Add Regex");
@@ -1777,7 +1778,7 @@ fn populate_rules_lists(lb1: &gtk::ListBox, lb2: &gtk::ListBox, state: &Rc<RefCe
     for c in lb2.children() { lb2.remove(&c); }
     let (rr, tr) = { let s = state.borrow(); (s.store.replace_rules.clone(), s.store.tts_regex_rules.clone()) };
     for (idx, r) in rr.iter().enumerate() {
-        let bx = gtk::Box::new(gtk::Orientation::HORIZONTAL, 6);
+        let bx = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         bx.pack_start(&gtk::Label::new(Some(&format!("\\"{}\\" → \\"{}\\"", r.find, r.replace))), true, true, 0);
         let del = gtk::Button::with_label("×");
         let st2 = Rc::clone(state); let l1 = lb1.clone(); let l2 = lb2.clone();
@@ -1788,7 +1789,7 @@ fn populate_rules_lists(lb1: &gtk::ListBox, lb2: &gtk::ListBox, state: &Rc<RefCe
         bx.pack_end(&del, false, false, 0); lb1.add(&bx);
     }
     for (idx, r) in tr.iter().enumerate() {
-        let bx = gtk::Box::new(gtk::Orientation::HORIZONTAL, 6);
+        let bx = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         bx.pack_start(&gtk::Label::new(Some(&format!("/{}/ → \\"{}\\"", r.pattern, r.replacement))), true, true, 0);
         let del = gtk::Button::with_label("×");
         let st2 = Rc::clone(state); let l1 = lb1.clone(); let l2 = lb2.clone();
@@ -1869,7 +1870,7 @@ fn refresh_shelf(state: &Rc<RefCell<AppState>>) {
         if !query.is_empty() && !book.title.to_ascii_lowercase().contains(&query) && !book.author.to_ascii_lowercase().contains(&query) && !book.format.to_ascii_lowercase().contains(&query) { continue; }
         if mode == "Favorites" && !book.favorite { continue; }
 
-        let card = gtk::Box::new(if is_list { gtk::Orientation::HORIZONTAL } else { gtk::Orientation::VERTICAL }, 8);
+        let card = gtk::Box::new(if is_list { gtk::Orientation::Horizontal } else { gtk::Orientation::Vertical }, 8);
         card.set_widget_name("moon-book-card"); card.set_border_width(10);
         if !is_list { card.set_size_request(175, 232); }
 
@@ -1877,7 +1878,7 @@ fn refresh_shelf(state: &Rc<RefCell<AppState>>) {
             card.pack_start(&gtk::Image::from_pixbuf(Some(&pb)), false, false, 0);
         }
 
-        let info_box = gtk::Box::new(gtk::Orientation::VERTICAL, 4);
+        let info_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
         let title_lbl = gtk::Label::new(None);
         title_lbl.set_markup(&format!("<b>{}</b>", glib::markup_escape_text(&book.title)));
         title_lbl.set_xalign(0.0); title_lbl.set_line_wrap(true); title_lbl.set_max_width_chars(if is_list { 54 } else { 18 });
@@ -1891,7 +1892,7 @@ fn refresh_shelf(state: &Rc<RefCell<AppState>>) {
         info_box.pack_start(&prog, false, false, 2);
         card.pack_start(&info_box, true, true, 0);
 
-        let row = gtk::Box::new(gtk::Orientation::HORIZONTAL, 4);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         let read_btn = gtk::Button::with_label("Read");
         { let st = Rc::clone(state); let p = PathBuf::from(&book.path); read_btn.connect_clicked(move |_| open_book_path(&st, &p)); }
         let alias_btn = gtk::Button::with_label("⇄");
@@ -1962,8 +1963,8 @@ fn load_opds_catalog(state: &Rc<RefCell<AppState>>) {
         };
         st_ui.borrow_mut().opds_entries = entries.clone();
         for entry in entries {
-            let row_box = gtk::Box::new(gtk::Orientation::HORIZONTAL, 10); row_box.set_border_width(8);
-            let text_col = gtk::Box::new(gtk::Orientation::VERTICAL, 2);
+            let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10); row_box.set_border_width(8);
+            let text_col = gtk::Box::new(gtk::Orientation::Vertical, 2);
             let t = gtk::Label::new(None);
             t.set_markup(&format!("<b>{}</b>  —  {}", glib::markup_escape_text(&entry.title), glib::markup_escape_text(&entry.author)));
             t.set_xalign(0.0); t.set_ellipsize(pango::EllipsizeMode::End); text_col.pack_start(&t, false, false, 0);
@@ -2392,7 +2393,7 @@ fn refresh_bookmarks(state: &Rc<RefCell<AppState>>) {
     if let Some(ref bid) = s.current_book_id {
         if let Some(b) = s.store.books.get(bid) {
             for (idx, bm) in b.bookmarks.iter().enumerate() {
-                let hbox = gtk::Box::new(gtk::Orientation::HORIZONTAL, 4);
+                let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 4);
                 hbox.set_margin_start(8); hbox.set_margin_end(4); hbox.set_margin_top(4); hbox.set_margin_bottom(4);
                 let lbl = gtk::Label::new(Some(&bm.label));
                 lbl.set_xalign(0.0); lbl.set_ellipsize(pango::EllipsizeMode::End);
@@ -2578,7 +2579,7 @@ fn refresh_highlights(state: &Rc<RefCell<AppState>>) {
     if let Some(ref bid) = s.current_book_id {
         if let Some(b) = s.store.books.get(bid) {
             for (idx, hl) in b.highlights.iter().enumerate() {
-                let bx = gtk::Box::new(gtk::Orientation::VERTICAL, 4); bx.set_border_width(6);
+                let bx = gtk::Box::new(gtk::Orientation::Vertical, 4); bx.set_border_width(6);
                 let excerpt: String = hl.text.chars().take(80).collect();
                 let lbl = gtk::Label::new(Some(&format!("[{}·{}] {}", hl.style, hl.color.to_uppercase(), excerpt)));
                 lbl.set_xalign(0.0); lbl.set_line_wrap(true); lbl.set_max_width_chars(28); bx.pack_start(&lbl, false, false, 0);
@@ -2586,7 +2587,7 @@ fn refresh_highlights(state: &Rc<RefCell<AppState>>) {
                     let n_lbl = gtk::Label::new(Some(&format!("Note: {}", hl.note)));
                     n_lbl.set_xalign(0.0); n_lbl.set_line_wrap(true); bx.pack_start(&n_lbl, false, false, 0);
                 }
-                let act_row = gtk::Box::new(gtk::Orientation::HORIZONTAL, 4);
+                let act_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
                 let edit_btn = gtk::Button::with_label("Edit Note");
                 edit_btn.set_relief(gtk::ReliefStyle::None);
                 let st_e = Rc::clone(state);

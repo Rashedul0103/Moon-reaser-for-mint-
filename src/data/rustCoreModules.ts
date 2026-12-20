@@ -925,9 +925,9 @@ pub fn import_mrexpt_or_mrpro(path: &Path, store: &mut LibraryStore) -> Result<S
                 continue;
             }
             let title_hint = parts[1].trim().to_ascii_lowercase();
-            let raw_fname = parts[2].trim().trim_end_matches(['/', '\\']);
+            let raw_fname = parts[2].trim().trim_end_matches(['/', '\\\\']);
             let fname_hint = raw_fname
-                .rsplit(['/', '\\'])
+                .rsplit(['/', '\\\\'])
                 .next()
                 .unwrap_or(raw_fname)
                 .to_ascii_lowercase();
@@ -1048,8 +1048,8 @@ pub fn import_mrexpt_or_mrpro(path: &Path, store: &mut LibraryStore) -> Result<S
                     let ts = r.get("time").and_then(|v| v.as_u64()).unwrap_or_else(|| now_secs() * 1000) / 1000;
                     if orig.is_empty() { continue; }
 
-                    let trimmed_hint = book_hint.trim().trim_end_matches(['/', '\\']);
-                    let fname_only = trimmed_hint.rsplit(['/', '\\']).next().unwrap_or(trimmed_hint).to_string();
+                    let trimmed_hint = book_hint.trim().trim_end_matches(['/', '\\\\']);
+                    let fname_only = trimmed_hint.rsplit(['/', '\\\\']).next().unwrap_or(trimmed_hint).to_string();
                     let target_id = store
                         .books
                         .iter()

@@ -505,7 +505,7 @@ fn handle_http_client(mut stream: TcpStream, dest_dir: &Path, expected_pin: &str
             if let Some(fn_pos) = find_bytes(&body, b"filename=\\"") {
                 if let Some(q2) = find_bytes(&body[fn_pos + 10..], b"\\"") {
                     let raw_name = String::from_utf8_lossy(&body[fn_pos + 10..fn_pos + 10 + q2]).to_string();
-                    let stripped = raw_name.trim().rsplit(['/', '\\']).next().unwrap_or("");
+                    let stripped = raw_name.trim().rsplit(['/', '\\\\']).next().unwrap_or("");
                     let safe = if stripped.is_empty() || stripped == "." || stripped == ".." {
                         "upload.epub".to_string()
                     } else {

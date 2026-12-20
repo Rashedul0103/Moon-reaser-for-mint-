@@ -297,7 +297,7 @@ fn render_pdf_page_html(
           <div id='link-layer'></div>
           <canvas id='draw-canvas'></canvas>
         </div></div>
-        <div id='pdf-note-pop'><div id='pdf-note-body'></div><button onclick="document.getElementById('pdf-note-pop').style.display='none'" style='margin-top:8px;padding:3px 10px;cursor:pointer;'>Close</button></div>
+        <div id='pdf-note-pop'><div id='pdf-note-body'></div><button id='pdf-note-close' style='margin-top:8px;padding:3px 10px;cursor:pointer;'>Close</button></div>
         <script>
         var SPANS = {spans};
         var LINKS = {links};
@@ -516,6 +516,9 @@ fn render_pdf_page_html(
           }}
         }});
 
+        document.getElementById('pdf-note-close').addEventListener('click', function() {{
+          document.getElementById('pdf-note-pop').style.display = 'none';
+        }});
         document.getElementById('pdf-img').addEventListener('load', buildPdfLayers);
         if (document.getElementById('pdf-img').complete) buildPdfLayers();
         window.addEventListener('resize', drawOverlay);

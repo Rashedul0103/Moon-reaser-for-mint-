@@ -2,13 +2,13 @@
 
 MintDeb Studio packages native Linux Mint `.deb` applications and embeds **Mint Moon Reader (`mint-moon-reader-rs` v4.0.0)** — a Rust + GTK3 + WebKit2GTK + MuPDF desktop e-book reader inspired by Moon+ Reader Pro.
 
-## Automated Build via GitHub Actions
+## Automated Build & Release via GitHub Actions
 
-This repository includes `.github/workflows/build-deb.yml`, which automatically extracts the Rust source from `src/data/`, compiles the release binary, and builds installable `.deb` packages for:
-- **Linux Mint 22** (`ubuntu-24.04` runner -> artifact `mint-moon-reader-rs-mint-22`)
-- **Linux Mint 21** (`ubuntu-22.04` runner -> artifact `mint-moon-reader-rs-mint-21`)
+Every push to `main` automatically runs `.github/workflows/build-deb.yml`, increments the version tag (e.g. `v4.0.1`, `v4.0.2`, ...), compiles the Rust binary in isolation, and publishes both `.deb` packages under **Releases**:
+- **Linux Mint 22** (`mint-moon-reader-rs_<version>_mint-22_amd64.deb`)
+- **Linux Mint 21** (`mint-moon-reader-rs_<version>_mint-21_amd64.deb`)
 
-Download the `.deb` artifact from the **Actions** tab, unzip it, and install on Linux Mint:
+Download the `.deb` for your Mint version from the **Releases** tab and install it:
 
 ```bash
 sudo apt update

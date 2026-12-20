@@ -1,12 +1,63 @@
-name: Build Mint Moon Reader .deb
+name: Build & Release Mint Moon Reader .deb
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: build-deb-release
+  cancel-in-progress: false
+
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+
+    steps:
+      - name: Checkout repository with tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next version number
+        id: ver
+        run: |
+          BASE_VER="$(awk "/id: 'moon-reader-rust'/{f=1} f && /version: '/{print; exit}" src/data/mintTemplates.ts | sed -E "s/.*version: '([0-9]+\.[0-9]+\.[0-9]+)'.*/\1/")"
+          if [ -z "$BASE_VER" ]; then
+            BASE_VER="4.0.0"
+          fi
+
+          git fetch --tags --force
+          LATEST_TAG="$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+          LATEST_VER="${LATEST_TAG#v}"
+
+          if [ -z "$LATEST_VER" ]; then
+            IFS='.' read -r MAJ MIN PAT <<< "$BASE_VER"
+            NEXT_VER="${MAJ}.${MIN}.$((PAT + 1))"
+          else
+            HIGHER="$(printf '%s\n%s\n' "$BASE_VER" "$LATEST_VER" | sort -V | tail -n 1)"
+            if [ "$HIGHER" = "$BASE_VER" ] && [ "$BASE_VER" != "$LATEST_VER" ]; then
+              NEXT_VER="$BASE_VER"
+            else
+              IFS='.' read -r MAJ MIN PAT <<< "$LATEST_VER"
+              NEXT_VER="${MAJ}.${MIN}.$((PAT + 1))"
+            fi
+          fi
+
+          echo "Base version: $BASE_VER"
+          echo "Latest tag: ${LATEST_TAG:-none}"
+          echo "Next release version: $NEXT_VER (tag: v$NEXT_VER)"
+          echo "version=$NEXT_VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$NEXT_VER" >> "$GITHUB_OUTPUT"
+
   build-deb:
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -18,6 +69,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       DEBIAN_FRONTEND: noninteractive
+      BUILD_VERSION: ${{ needs.prepare.outputs.version }}
 
     steps:
       - name: Checkout repository
@@ -43,9 +95,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Generate build-mint-moon-reader-rs.sh from TypeScript sources
+      - name: Generate build-mint-moon-reader-rs.sh (v${{ needs.prepare.outputs.version }})
         run: |
-          npm install --no-audit --no-fund --no-save tsx fflate
+          mkdir -p /tmp/gen-deps
+          echo '{}' > /tmp/gen-deps/package.json
+          npm --prefix /tmp/gen-deps install --no-audit --no-fund esbuild fflate
           cat << 'EOF' > ./gen-build.mts
           import { writeFileSync } from 'node:fs';
           import { MINT_TEMPLATES } from './src/data/mintTemplates';
@@ -53,10 +107,24 @@ jobs:
 
           const tpl = MINT_TEMPLATES.find((t) => t.id === 'moon-reader-rust');
           if (!tpl) throw new Error('moon-reader-rust template not found');
-          writeFileSync('build-mint-moon-reader-rs.sh', generateRustDebBuildScript(tpl.create()), { mode: 0o755 });
+          const proj = tpl.create();
+          const buildVersion = process.env.BUILD_VERSION;
+          if (buildVersion) {
+            proj.metadata.version = buildVersion;
+            const cargoFile = proj.files.find((f) => f.path.endsWith('Cargo.toml'));
+            if (cargoFile) {
+              cargoFile.content = cargoFile.content.replace(
+                /^version = "[^"]+"/m,
+                `version = "${buildVersion}"`
+              );
+            }
+          }
+          writeFileSync('build-mint-moon-reader-rs.sh', generateRustDebBuildScript(proj), { mode: 0o755 });
           EOF
-          npx tsx ./gen-build.mts
-          rm -f ./gen-build.mts
+          NODE_PATH=/tmp/gen-deps/node_modules /tmp/gen-deps/node_modules/.bin/esbuild ./gen-build.mts \
+            --bundle --platform=node --format=esm --outfile=/tmp/gen-build.mjs
+          node /tmp/gen-build.mjs
+          rm -rf ./gen-build.mts /tmp/gen-build.mjs /tmp/gen-deps
 
       - name: Enable Universe (Ubuntu 22.04) & verify script syntax
         run: |
@@ -66,13 +134,41 @@ jobs:
       - name: Compile Rust binary & package .deb
         run: ./build-mint-moon-reader-rs.sh
 
-      - name: Inspect built .deb archive
+      - name: Rename & inspect built .deb archive
         run: |
-          dpkg -I mint-moon-reader-rs_*.deb
-          dpkg -c mint-moon-reader-rs_*.deb | head -n 40
+          ARCH="$(dpkg --print-architecture)"
+          OUT_DEB="mint-moon-reader-rs_${BUILD_VERSION}_${{ matrix.target }}_${ARCH}.deb"
+          mv mint-moon-reader-rs_*.deb "$OUT_DEB"
+          dpkg -I "$OUT_DEB"
+          dpkg -c "$OUT_DEB" | head -n 40
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4
         with:
           name: mint-moon-reader-rs-${{ matrix.target }}
-          path: mint-moon-reader-rs_*.deb
+          path: mint-moon-reader-rs_*_${{ matrix.target }}_*.deb
+
+  release:
+    needs: [prepare, build-deb]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+
+    steps:
+      - name: Download built .deb packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release with .deb assets
+        run: |
+          ls -lh release-assets/
+          gh release create "$TAG" release-assets/*.deb \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Mint Moon Reader $TAG" \
+            --generate-notes

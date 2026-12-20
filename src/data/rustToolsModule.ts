@@ -71,7 +71,7 @@ fn search_stardict_folder(dir: &Path, word_lower: &str) -> Option<(String, Strin
     let dict_p = dict_path?;
     let idx_bytes = fs::read(&idx_p).ok()?;
 
-    // Parse StarDict .idx entries: <utf8\0><u32 offset><u32 size>
+    // Parse StarDict .idx entries: <utf8\\0><u32 offset><u32 size>
     let mut i = 0usize;
     while i < idx_bytes.len() {
         let Some(nul_rel) = idx_bytes[i..].iter().position(|&b| b == 0) else { break };

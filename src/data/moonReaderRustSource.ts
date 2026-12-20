@@ -625,7 +625,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
         hl_bar,
         hl_style_combo,
         pdf_bar,
-        pdf_tool_combo,
+        pdf_tool_combo: pdf_tool_combo.clone(),
         webview: webview.clone(),
         search_bar,
         find_entry,

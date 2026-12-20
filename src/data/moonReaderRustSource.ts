@@ -28,8 +28,8 @@ use formats::{
     download_opds_epub, BookChapter, ChapterContent, LoadedBook, OpdsEntry, TocEntry,
 };
 use library::{
-    apply_eye_care_hex, book_id_for_path, books_download_dir, content_fingerprint, now_millis,
-    now_secs, quotes_dir, read_system_battery_label, resolve_theme_rgb, AiProviderConfig,
+    apply_eye_care_hex, book_id_for_path, books_download_dir, cache_dir, content_fingerprint,
+    now_millis, now_secs, quotes_dir, read_system_battery_label, resolve_theme_rgb, AiProviderConfig,
     BookEntry, Bookmark, Highlight, InkStroke, LibraryStore, PdfShape, ReplaceRule,
     TtsRegexRule, THEMES,
 };
@@ -649,7 +649,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     // WebKit2GTK JS -> Rust bridge via document.title ("MOON:{...}")
     {
         let st = Rc::clone(&state);
-        webview.connect_notify(Some("title"), move |wv, _| {
+        webview.connect_notify_local(Some("title"), move |wv, _| {
             let Some(title_gs) = wv.title() else { return };
             let title_str = title_gs.as_str();
             if !title_str.starts_with("MOON:") { return; }
@@ -2271,8 +2271,9 @@ fn load_chapter_at(
         } else { (Vec::new(), Vec::new(), Vec::new(), 0, String::new()) };
         s.store.save();
 
+        let chap_len = chapter_plain_text(&s.chapters[idx]).len();
+        s.current_chapter_chars = chap_len;
         let chap = &s.chapters[idx];
-        s.current_chapter_chars = chapter_plain_text(chap).len();
         let out_path = write_reader_document(
             chap, idx, &s.store.settings, &s.store.replace_rules, &hls, &inks, &shapes,
             &s.footnotes, &s.search_term, init_off, &init_anchor, fragment,

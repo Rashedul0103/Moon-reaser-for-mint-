@@ -11,6 +11,7 @@ gdk-pixbuf = "0.18"
 gio = "0.18"
 glib = "0.18"
 pango = "0.18"
+pangocairo = "0.18"
 webkit2gtk = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -30,6 +31,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +143,7 @@ pub struct ReaderSettings {
     pub reading_ruler: bool,
     pub pdf_reflow: bool,
     pub pdf_auto_crop: bool,
+    pub prefer_rich_web: bool,
     pub auto_scroll_speed: i32,
     pub tts_rate: i32,
     pub tts_pitch: i32,
@@ -197,6 +200,7 @@ impl Default for ReaderSettings {
             reading_ruler: false,
             pdf_reflow: false,
             pdf_auto_crop: false,
+            prefer_rich_web: false,
             auto_scroll_speed: 3,
             tts_rate: 0,
             tts_pitch: 0,
@@ -409,17 +413,31 @@ pub fn content_fingerprint(path: &Path) -> String {
 }
 
 // Secret-tool / libsecret GNOME/Mint keyring helpers with safe 0600 fallback
+// Cached so library saves never repeatedly fork subprocesses on low-end PCs.
 pub fn keyring_available() -> bool {
-    Command::new("which")
-        .arg("secret-tool")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        Command::new("which")
+            .arg("secret-tool")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    })
+}
+
+fn secret_cache() -> &'static Mutex<HashMap<String, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub fn store_secret_in_keyring(key_name: &str, value: &str) -> bool {
     if value.is_empty() || !keyring_available() {
         return false;
+    }
+    if let Ok(cache) = secret_cache().lock() {
+        if cache.get(key_name).map(|v| v.as_str()) == Some(value) {
+            return true;
+        }
     }
     let Ok(mut child) = Command::new("secret-tool")
         .args(["store", "--label", "Mint Moon Reader Credential", "service", "mint-moon-reader", "key", key_name])
@@ -432,7 +450,13 @@ pub fn store_secret_in_keyring(key_name: &str, value: &str) -> bool {
         use std::io::Write;
         let _ = stdin.write_all(value.as_bytes());
     }
-    child.wait().map(|s| s.success()).unwrap_or(false)
+    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+    if ok {
+        if let Ok(mut cache) = secret_cache().lock() {
+            cache.insert(key_name.to_string(), value.to_string());
+        }
+    }
+    ok
 }
 
 pub fn load_secret_from_keyring(key_name: &str) -> Option<String> {
@@ -447,7 +471,60 @@ pub fn load_secret_from_keyring(key_name: &str) -> Option<String> {
         return None;
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
+    if s.is_empty() {
+        None
+    } else {
+        if let Ok(mut cache) = secret_cache().lock() {
+            cache.insert(key_name.to_string(), s.clone());
+        }
+        Some(s)
+    }
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else { return 0; };
+    let mut total = 0u64;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if let Ok(md) = ent.metadata() {
+            if md.is_dir() {
+                total += dir_size_bytes(&p);
+            } else {
+                total += md.len();
+            }
+        }
+    }
+    total
+}
+
+pub fn prune_old_cache(max_bytes: u64, skip_book_id: Option<&str>) {
+    let root = cache_dir();
+    let Ok(entries) = fs::read_dir(&root) else { return; };
+    let mut dirs: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        let p = ent.path();
+        let Ok(md) = ent.metadata() else { continue; };
+        if !md.is_dir() {
+            total += md.len();
+            continue;
+        }
+        let sz = dir_size_bytes(&p);
+        total += sz;
+        if name == "covers" || skip_book_id == Some(name.as_str()) {
+            continue;
+        }
+        let mtime = md.modified().unwrap_or(UNIX_EPOCH);
+        dirs.push((mtime, sz, p));
+    }
+    if total <= max_bytes { return; }
+    dirs.sort_by_key(|(t, _, _)| *t);
+    for (_, sz, p) in dirs {
+        if total <= max_bytes { break; }
+        let _ = fs::remove_dir_all(&p);
+        total = total.saturating_sub(sz);
+    }
 }
 
 impl LibraryStore {
@@ -497,7 +574,7 @@ impl LibraryStore {
             }
         }
 
-        if let Ok(json) = serde_json::to_string_pretty(&disk_copy) {
+        if let Ok(json) = serde_json::to_string(&disk_copy) {
             if fs::write(&tmp, json).is_ok() {
                 #[cfg(unix)]
                 {
@@ -708,21 +785,33 @@ pub fn apply_eye_care_hex(rgb: (u8, u8, u8), brightness_pct: i32, blue_filter_pc
 }
 
 pub fn read_system_battery_label() -> Option<String> {
-    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
-        return None;
-    };
-    for ent in entries.flatten() {
-        let p = ent.path();
-        let name = ent.file_name().to_string_lossy().to_string();
-        if name.starts_with("BAT") {
-            if let Ok(cap) = fs::read_to_string(p.join("capacity")) {
-                let st = fs::read_to_string(p.join("status")).unwrap_or_default();
-                let icon = if st.trim() == "Charging" { "⚡" } else { "🔋" };
-                return Some(format!("{}{}%", icon, cap.trim()));
+    static BAT_CACHE: OnceLock<Mutex<(u64, Option<String>)>> = OnceLock::new();
+    let now = now_secs();
+    let cache = BAT_CACHE.get_or_init(|| Mutex::new((0, None)));
+    if let Ok(guard) = cache.lock() {
+        if guard.0 > 0 && now.saturating_sub(guard.0) < 60 {
+            return guard.1.clone();
+        }
+    }
+    let mut found = None;
+    if let Ok(entries) = fs::read_dir("/sys/class/power_supply") {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.starts_with("BAT") {
+                if let Ok(cap) = fs::read_to_string(p.join("capacity")) {
+                    let st = fs::read_to_string(p.join("status")).unwrap_or_default();
+                    let icon = if st.trim() == "Charging" { "⚡" } else { "🔋" };
+                    found = Some(format!("{}{}%", icon, cap.trim()));
+                    break;
+                }
             }
         }
     }
-    None
+    if let Ok(mut guard) = cache.lock() {
+        *guard = (now, found.clone());
+    }
+    found
 }
 `;
 

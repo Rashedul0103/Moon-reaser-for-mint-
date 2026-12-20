@@ -2,9 +2,14 @@ export { RUST_CARGO_TOML, RUST_LIBRARY_RS, RUST_SYNC_RS } from './rustCoreModule
 export { RUST_FORMATS_RS } from './rustFormatsModule';
 export { RUST_RENDERER_RS } from './rustRendererModule';
 export { RUST_TOOLS_RS } from './rustToolsModule';
+export { RUST_BUILD_RS, RUST_POPPLER_SHIM_C, RUST_NATIVE_PDF_RS } from './rustPopplerModule';
+export { RUST_NATIVE_REFLOW_RS, RUST_NATIVE_IMAGE_RS } from './rustNativeViewsModule';
 
 export const RUST_MAIN_RS = `mod formats;
 mod library;
+mod native_image;
+mod native_pdf;
+mod native_reflow;
 mod renderer;
 mod sync;
 mod tools;
@@ -21,19 +26,26 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use webkit2gtk::{WebView, WebViewExt};
+use webkit2gtk::{
+    CacheModel, HardwareAccelerationPolicy, SettingsExt, WebContextExt, WebView, WebViewExt,
+};
 
 use formats::{
-    export_pdf_with_annotations, fetch_opds_feed, is_supported_extension, load_book,
-    download_opds_epub, BookChapter, ChapterContent, LoadedBook, OpdsEntry, TocEntry,
+    ensure_lazy_image_loaded, ensure_pdf_page_loaded, export_pdf_with_annotations,
+    fetch_opds_feed, is_supported_extension, load_book, download_opds_epub,
+    search_pdf_streaming, BookChapter, ChapterContent, LazyImageData, LoadedBook,
+    OpdsEntry, PdfPageData, SinglePageAnnots, TocEntry,
 };
 use library::{
     apply_eye_care_hex, book_id_for_path, books_download_dir, cache_dir, content_fingerprint,
-    now_millis, now_secs, quotes_dir, read_system_battery_label, resolve_theme_rgb, AiProviderConfig,
-    BookEntry, Bookmark, Highlight, InkStroke, LibraryStore, PdfShape, ReplaceRule,
-    TtsRegexRule, THEMES,
+    now_millis, now_secs, prune_old_cache, quotes_dir, read_system_battery_label,
+    resolve_theme_rgb, AiProviderConfig, BookEntry, Bookmark, Highlight, InkStroke,
+    LibraryStore, PdfShape, ReplaceRule, TtsRegexRule, THEMES,
 };
-use renderer::write_reader_document;
+use native_image::NativeImageView;
+use native_pdf::NativePdfView;
+use native_reflow::NativeReflowView;
+use renderer::{pdf_slot_payload_js, write_pdf_scroll_shell, write_reader_document};
 use sync::{
     check_cloud_po_for_book, export_full_backup, import_mrexpt_or_mrpro,
     launch_rclone_oauth_terminal, list_rclone_remotes, restore_full_backup,
@@ -43,6 +55,15 @@ use tools::{
     generate_quote_card_png, lookup_stardict_offline, query_ai_provider,
     start_wifi_transfer_server, translate_inline_online,
 };
+
+#[derive(Clone, Copy, PartialEq)]
+enum ActiveEngine {
+    None,
+    NativePdf,
+    NativeReflow,
+    NativeImage,
+    WebKit,
+}
 
 #[derive(Clone, Default)]
 struct PendingSelection {
@@ -74,9 +95,13 @@ struct AppState {
     current_page: usize,
     total_pages: usize,
     current_chapter_chars: usize,
+    page_load_seq: u64,
     image_zoom: f64,
     active_pdf_tool: String,
     active_draw_color: String,
+    pdf_scroll_active: bool,
+    pdf_slot_busy: bool,
+    pdf_slot_queue: Vec<usize>,
     search_term: String,
     pending_sel: Option<PendingSelection>,
     hud_visible: bool,
@@ -84,6 +109,14 @@ struct AppState {
     is_fullscreen: bool,
     session_reading_secs: i32,
     session_words_est: u64,
+    last_evict_page: usize,
+    save_timer: Option<glib::SourceId>,
+    cover_cache: HashMap<String, Pixbuf>,
+    cover_gen: u64,
+    active_engine: ActiveEngine,
+    active_pdf_path: Option<PathBuf>,
+    jump_back_page: Option<usize>,
+    toast_timer: Option<glib::SourceId>,
     auto_scroll_source: Option<glib::SourceId>,
     tts_state: Arc<Mutex<TtsWorkerState>>,
     tts_child: Arc<Mutex<Option<Child>>>,
@@ -119,9 +152,15 @@ struct AppState {
     pdf_bar: gtk::Box,
     pdf_tool_combo: gtk::ComboBoxText,
 
-    webview: WebView,
+    reader_stack: gtk::Stack,
+    native_pdf: NativePdfView,
+    native_reflow: NativeReflowView,
+    native_image: NativeImageView,
+    webview: Option<WebView>,
     search_bar: gtk::SearchBar,
     find_entry: gtk::SearchEntry,
+    toast_lbl: gtk::Label,
+    undo_jump_btn: gtk::Button,
     bottom_dock: gtk::Box,
     scrubber: gtk::Scale,
     status_bar: gtk::Box,
@@ -155,6 +194,7 @@ fn chapter_plain_text(ch: &BookChapter) -> &str {
         ChapterContent::HtmlFile { plain_text, .. } => plain_text,
         ChapterContent::HtmlInline { plain_text, .. } => plain_text,
         ChapterContent::PdfPage(p) => &p.plain_text,
+        ChapterContent::LazyImage(_) => "",
         ChapterContent::ImagePath(_) => "",
     }
 }
@@ -518,38 +558,64 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     sidebar_nb.append_page(&hl_box, Some(&gtk::Label::new(Some("Notes"))));
     paned.pack1(&sidebar_nb, false, false);
 
-    let webview = WebView::new();
-    webview.set_hexpand(true);
-    webview.set_vexpand(true);
-    paned.pack2(&webview, true, false);
+    let reader_stack = gtk::Stack::new();
+    reader_stack.set_hexpand(true);
+    reader_stack.set_vexpand(true);
+    reader_stack.set_transition_type(gtk::StackTransitionType::None);
+
+    let native_pdf = NativePdfView::new();
+    let native_reflow = NativeReflowView::new();
+    let native_image = NativeImageView::new();
+    reader_stack.add_named(&native_pdf.widget, "native_pdf");
+    reader_stack.add_named(&native_reflow.widget, "native_reflow");
+    reader_stack.add_named(&native_image.widget, "native_image");
+
+    paned.pack2(&reader_stack, true, false);
     reader_outer.pack_start(&paned, true, true, 0);
+
+    let toast_lbl = gtk::Label::new(None);
+    toast_lbl.set_widget_name("moon-toast");
+    toast_lbl.set_halign(gtk::Align::Center);
+    toast_lbl.set_no_show_all(true);
+    reader_outer.pack_start(&toast_lbl, false, false, 2);
 
     let bottom_dock = gtk::Box::new(gtk::Orientation::Vertical, 4);
     bottom_dock.set_widget_name("moon-bottom-dock");
-    bottom_dock.set_border_width(8);
+    bottom_dock.set_border_width(6);
 
-    let scrubber_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let scrubber_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let undo_jump_btn = gtk::Button::with_label("↩ Back");
+    undo_jump_btn.set_widget_name("moon-undo-jump");
+    undo_jump_btn.set_tooltip_text(Some("Return to page before link jump"));
+    undo_jump_btn.set_no_show_all(true);
     let prev_chap_btn = gtk::Button::with_label("⏮");
     let scrubber = gtk::Scale::with_range(gtk::Orientation::Horizontal, 1.0, 100.0, 1.0);
     scrubber.set_draw_value(false);
     scrubber.set_hexpand(true);
     let next_chap_btn = gtk::Button::with_label("⏭");
+    scrubber_row.pack_start(&undo_jump_btn, false, false, 0);
     scrubber_row.pack_start(&prev_chap_btn, false, false, 0);
     scrubber_row.pack_start(&scrubber, true, true, 0);
     scrubber_row.pack_start(&next_chap_btn, false, false, 0);
     bottom_dock.pack_start(&scrubber_row, false, false, 0);
 
-    let dock_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let back_shelf_btn = gtk::Button::with_label("My Shelf");
-    let toc_dock_btn = gtk::Button::with_label("Contents");
-    let day_night_btn = gtk::Button::with_label("Night / Day");
-    let autoscroll_btn = gtk::ToggleButton::with_label("Auto-Scroll");
-    let tts_btn = gtk::Button::with_label("Read Aloud");
-    let tts_pause_btn = gtk::Button::with_label("Pause TTS");
-    let prev_page_btn = gtk::Button::with_label("◀ Page");
-    let next_page_btn = gtk::Button::with_label("Page ▶");
+    let dock_actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let back_shelf_btn = gtk::Button::with_label("← Shelf");
+    let toc_dock_btn = gtk::Button::with_label("☰ TOC");
+    let aa_dock_btn = gtk::Button::with_label("Aa");
+    aa_dock_btn.set_tooltip_text(Some("Fonts, Themes & Reading Options"));
+    let mode_dock_btn = gtk::Button::with_label("◫ Mode");
+    mode_dock_btn.set_tooltip_text(Some("Toggle Paginated Flip / Continuous Scroll"));
+    let day_night_btn = gtk::Button::with_label("☾ Night");
+    let autoscroll_btn = gtk::ToggleButton::with_label("↕ Auto");
+    let tts_btn = gtk::Button::with_label("♪ TTS");
+    let tts_pause_btn = gtk::Button::with_label("⏸");
+    let prev_page_btn = gtk::Button::with_label("◀");
+    let next_page_btn = gtk::Button::with_label("▶");
     dock_actions.pack_start(&back_shelf_btn, false, false, 0);
     dock_actions.pack_start(&toc_dock_btn, false, false, 0);
+    dock_actions.pack_start(&aa_dock_btn, false, false, 0);
+    dock_actions.pack_start(&mode_dock_btn, false, false, 0);
     dock_actions.pack_start(&day_night_btn, false, false, 0);
     dock_actions.pack_start(&autoscroll_btn, false, false, 0);
     dock_actions.pack_start(&tts_btn, false, false, 0);
@@ -584,9 +650,13 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
         current_page: 1,
         total_pages: 1,
         current_chapter_chars: 0,
+        page_load_seq: 0,
         image_zoom: 1.0,
         active_pdf_tool: "select".to_string(),
         active_draw_color: "#dc2626".to_string(),
+        pdf_scroll_active: false,
+        pdf_slot_busy: false,
+        pdf_slot_queue: Vec::new(),
         search_term: String::new(),
         pending_sel: None,
         hud_visible: true,
@@ -594,6 +664,14 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
         is_fullscreen: false,
         session_reading_secs: 0,
         session_words_est: 0,
+        last_evict_page: 0,
+        save_timer: None,
+        cover_cache: HashMap::new(),
+        cover_gen: 0,
+        active_engine: ActiveEngine::None,
+        active_pdf_path: None,
+        jump_back_page: None,
+        toast_timer: None,
         auto_scroll_source: None,
         tts_state: Arc::new(Mutex::new(TtsWorkerState::default())),
         tts_child: Arc::new(Mutex::new(None)),
@@ -626,9 +704,15 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
         hl_style_combo,
         pdf_bar,
         pdf_tool_combo: pdf_tool_combo.clone(),
-        webview: webview.clone(),
+        reader_stack,
+        native_pdf: native_pdf.clone(),
+        native_reflow: native_reflow.clone(),
+        native_image: native_image.clone(),
+        webview: None,
         search_bar,
         find_entry,
+        toast_lbl,
+        undo_jump_btn: undo_jump_btn.clone(),
         bottom_dock,
         scrubber,
         status_bar,
@@ -646,118 +730,151 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     apply_reader_styles(&state);
     refresh_shelf(&state);
 
-    // WebKit2GTK JS -> Rust bridge via document.title ("MOON:{...}")
+    // Wire Native Poppler PDF View callbacks (zero-WebKit, <100MB RAM)
     {
-        let st = Rc::clone(&state);
-        webview.connect_notify_local(Some("title"), move |wv, _| {
-            let Some(title_gs) = wv.title() else { return };
-            let title_str = title_gs.as_str();
-            if !title_str.starts_with("MOON:") { return; }
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(&title_str[5..]) else { return };
-            let cmd = val.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
-            match cmd {
-                "metrics" => {
-                    let page = val.get("page").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-                    let total = val.get("total").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
-                    let offset = val.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    let anchor = val.get("anchor").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    {
-                        let mut s = st.borrow_mut();
-                        s.current_page = page;
-                        s.total_pages = total;
-                        let total_chaps = s.chapters.len().max(1);
-                        let pct = (((s.current_chapter as f64 + (page as f64 / total as f64)) / total_chaps as f64) * 100.0)
-                            .round().clamp(0.0, 100.0) as u8;
-                        if let Some(ref bid) = s.current_book_id.clone() {
-                            if let Some(b) = s.store.books.get_mut(bid) {
-                                b.page = page;
-                                b.char_offset = offset;
-                                if !anchor.is_empty() { b.dom_anchor = anchor; }
-                                b.progress_pct = pct;
-                                b.last_opened = now_secs();
-                                b.last_opened_ms = now_millis();
-                            }
-                            s.store.save();
-                        }
-                    }
-                    update_custom_status_bar(&st);
-                }
-                "selection" => {
-                    let txt = val.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let start = val.get("start").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                    let end = val.get("end").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                    let rect = val.get("pdf_rect").and_then(|arr| arr.as_array()).and_then(|a| {
-                        if a.len() == 4 { Some((a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0), a[2].as_f64().unwrap_or(0.0), a[3].as_f64().unwrap_or(0.0))) }
-                        else { None }
-                    });
-                    if !txt.trim().is_empty() {
-                        let mut s = st.borrow_mut();
-                        s.pending_sel = Some(PendingSelection { text: txt, start, end, pdf_rect: rect });
-                        s.hl_bar.show_all();
-                    }
-                }
-                "ink_add" => {
-                    if let Some(stroke_val) = val.get("stroke") {
-                        if let Ok(stroke) = serde_json::from_value::<InkStroke>(stroke_val.clone()) {
-                            let mut s = st.borrow_mut();
-                            if let Some(ref bid) = s.current_book_id.clone() {
-                                if let Some(b) = s.store.books.get_mut(bid) { b.ink_strokes.push(stroke); }
-                                s.store.save();
-                            }
+        let st_open = Rc::clone(&state);
+        let st_met = Rc::clone(&state);
+        let st_sel = Rc::clone(&state);
+        let st_tap = Rc::clone(&state);
+        let st_uri = Rc::clone(&state);
+        let st_ink = Rc::clone(&state);
+        let st_shape = Rc::clone(&state);
+        let st_prompt = Rc::clone(&state);
+        let st_jump = Rc::clone(&state);
+        let st_srch = Rc::clone(&state);
+
+        native_pdf.set_callbacks(
+            Box::new(move |res| on_native_pdf_opened(&st_open, res)),
+            Box::new(move |page_idx, total| {
+                {
+                    let mut s = st_met.borrow_mut();
+                    let clamped = page_idx.min(total.saturating_sub(1));
+                    s.current_chapter = clamped;
+                    s.current_page = clamped + 1;
+                    s.total_pages = total.max(1);
+                    s.updating_scrubber = true;
+                    s.scrubber.set_value((clamped + 1) as f64);
+                    s.updating_scrubber = false;
+                    let pct = (((clamped + 1) as f64 / total.max(1) as f64) * 100.0).round().clamp(0.0, 100.0) as u8;
+                    if let Some(ref bid) = s.current_book_id.clone() {
+                        if let Some(b) = s.store.books.get_mut(bid) {
+                            b.chapter = clamped;
+                            b.page = 1;
+                            b.progress_pct = pct;
+                            b.last_opened = now_secs();
+                            b.last_opened_ms = now_millis();
                         }
                     }
                 }
-                "shape_add" => {
-                    if let Some(sv) = val.get("shape") {
-                        if let Ok(sh) = serde_json::from_value::<PdfShape>(sv.clone()) {
-                            let mut s = st.borrow_mut();
-                            if let Some(ref bid) = s.current_book_id.clone() {
-                                if let Some(b) = s.store.books.get_mut(bid) { b.pdf_shapes.push(sh); }
-                                s.store.save();
-                            }
+                schedule_save(&st_met);
+                update_custom_status_bar(&st_met);
+            }),
+            Box::new(move |page_idx, text, rect| {
+                if !text.trim().is_empty() {
+                    let mut s = st_sel.borrow_mut();
+                    s.current_chapter = page_idx;
+                    s.pending_sel = Some(PendingSelection { text, start: 0, end: 0, pdf_rect: Some(rect) });
+                    s.hl_bar.show_all();
+                }
+            }),
+            Box::new(move || { st_tap.borrow().hl_bar.hide(); toggle_reader_hud(&st_tap); }),
+            Box::new(move |uri| confirm_and_open_uri(&st_uri, &uri)),
+            Box::new(move |stroke| {
+                let mut s = st_ink.borrow_mut();
+                if let Some(ref bid) = s.current_book_id.clone() {
+                    if let Some(b) = s.store.books.get_mut(bid) { b.ink_strokes.push(stroke); }
+                }
+                drop(s);
+                schedule_save(&st_ink);
+            }),
+            Box::new(move |sh| {
+                let mut s = st_shape.borrow_mut();
+                if let Some(ref bid) = s.current_book_id.clone() {
+                    if let Some(b) = s.store.books.get_mut(bid) { b.pdf_shapes.push(sh); }
+                }
+                drop(s);
+                schedule_save(&st_shape);
+            }),
+            Box::new(move |pg, kind, col, rect| {
+                st_prompt.borrow_mut().current_chapter = pg;
+                prompt_and_add_pdf_shape(&st_prompt, &kind, &col, rect);
+            }),
+            Box::new(move |from_pg| {
+                let mut s = st_jump.borrow_mut();
+                s.jump_back_page = Some(from_pg);
+                s.undo_jump_btn.set_label(&format!("↩ p.{}", from_pg + 1));
+                s.undo_jump_btn.show();
+            }),
+            Box::new(move |pg_opt| {
+                if let Some(pg) = pg_opt {
+                    show_toast(&st_srch, &format!("Found on page {}", pg + 1));
+                    let mut s = st_srch.borrow_mut();
+                    s.current_chapter = pg;
+                    s.current_page = pg + 1;
+                } else {
+                    show_toast(&st_srch, "No matches found in PDF");
+                }
+                update_custom_status_bar(&st_srch);
+            }),
+        );
+    }
+
+    // Wire Native Pango+Cairo Reflow View callbacks (EPUB/MOBI/FB2/DOCX/MD/TXT)
+    {
+        let st_met = Rc::clone(&state);
+        let st_tap = Rc::clone(&state);
+        let st_sel = Rc::clone(&state);
+        let st_next = Rc::clone(&state);
+        let st_prev = Rc::clone(&state);
+        native_reflow.set_callbacks(
+            Box::new(move |page, total, offset| {
+                {
+                    let mut s = st_met.borrow_mut();
+                    s.current_page = page;
+                    s.total_pages = total.max(1);
+                    let total_chaps = s.chapters.len().max(1);
+                    let pct = (((s.current_chapter as f64 + (page as f64 / total.max(1) as f64)) / total_chaps as f64) * 100.0)
+                        .round().clamp(0.0, 100.0) as u8;
+                    if let Some(ref bid) = s.current_book_id.clone() {
+                        if let Some(b) = s.store.books.get_mut(bid) {
+                            b.page = page;
+                            b.char_offset = offset;
+                            b.progress_pct = pct;
+                            b.last_opened = now_secs();
+                            b.last_opened_ms = now_millis();
                         }
                     }
                 }
-                "shape_prompt" => {
-                    let kind = val.get("kind").and_then(|v| v.as_str()).unwrap_or("stamp").to_string();
-                    let color = val.get("color").and_then(|v| v.as_str()).unwrap_or("#dc2626").to_string();
-                    let rect = val.get("rect").and_then(|arr| arr.as_array()).map(|a| {
-                        (a.first().and_then(|x| x.as_f64()).unwrap_or(0.2), a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.2),
-                         a.get(2).and_then(|x| x.as_f64()).unwrap_or(0.35), a.get(3).and_then(|x| x.as_f64()).unwrap_or(0.28))
-                    }).unwrap_or((0.2, 0.2, 0.35, 0.28));
-                    prompt_and_add_pdf_shape(&st, &kind, &color, rect);
+                schedule_save(&st_met);
+                update_custom_status_bar(&st_met);
+            }),
+            Box::new(move || { st_tap.borrow().hl_bar.hide(); toggle_reader_hud(&st_tap); }),
+            Box::new(move |text, start, end| {
+                if !text.trim().is_empty() {
+                    let mut s = st_sel.borrow_mut();
+                    s.pending_sel = Some(PendingSelection { text, start, end, pdf_rect: None });
+                    s.hl_bar.show_all();
                 }
-                "goto_page_idx" => {
-                    if let Some(idx) = val.get("idx").and_then(|v| v.as_u64()) {
-                        load_chapter(&st, idx as usize, false, "");
-                    }
-                }
-                "open_uri" => {
-                    if let Some(uri) = val.get("uri").and_then(|v| v.as_str()) {
-                        confirm_and_open_uri(&st, uri);
-                    }
-                }
-                "tap_prev" => step_page(&st, -1),
-                "tap_next" => step_page(&st, 1),
-                "tap_center" => { st.borrow().hl_bar.hide(); toggle_reader_hud(&st); }
-                "next_chapter" => {
-                    let (cur, tot) = { let s = st.borrow(); (s.current_chapter, s.chapters.len()) };
-                    if cur + 1 < tot { load_chapter(&st, cur + 1, false, ""); }
-                }
-                "prev_chapter" => {
-                    let cur = st.borrow().current_chapter;
-                    if cur > 0 { load_chapter(&st, cur - 1, false, ""); }
-                }
-                "goto_href" => {
-                    let href = val.get("href").and_then(|v| v.as_str()).unwrap_or("");
-                    let (target_file, frag) = href.split_once('#').unwrap_or((href, ""));
-                    let found_idx = st.borrow().chapters.iter().position(|c| !c.href_name.is_empty() && target_file.ends_with(&c.href_name));
-                    if let Some(idx) = found_idx { load_chapter(&st, idx, false, frag); }
-                }
-                "find_next_chap" => find_next_chapter_in_book(&st),
-                _ => {}
-            }
-        });
+            }),
+            Box::new(move || {
+                let (cur, tot) = { let s = st_next.borrow(); (s.current_chapter, s.chapters.len()) };
+                if cur + 1 < tot { load_chapter(&st_next, cur + 1, false, ""); }
+            }),
+            Box::new(move || {
+                let cur = st_prev.borrow().current_chapter;
+                if cur > 0 { load_chapter(&st_prev, cur - 1, false, ""); }
+            }),
+        );
+    }
+
+    // Wire Native Image View callbacks (CBZ/DJVU)
+    {
+        let st_tap = Rc::clone(&state);
+        let st_step = Rc::clone(&state);
+        native_image.set_callbacks(
+            Box::new(move || { st_tap.borrow().hl_bar.hide(); toggle_reader_hud(&st_tap); }),
+            Box::new(move |delta| step_page(&st_step, delta)),
+        );
     }
 
     // Drawer & Shelf Navigation
@@ -1055,19 +1172,62 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     }
 
     // PDF Toolbar Handlers
-    { let st = Rc::clone(&state); pdf_crop_chk.connect_toggled(move |b| { { let mut s = st.borrow_mut(); s.store.settings.pdf_auto_crop = b.is_active(); s.store.save(); } reload_active_chapter(&st); }); }
-    { let st = Rc::clone(&state); pdf_reflow_chk.connect_toggled(move |b| { { let mut s = st.borrow_mut(); s.store.settings.pdf_reflow = b.is_active(); s.store.save(); } reload_active_chapter(&st); }); }
-    { let st = Rc::clone(&state); zoom_out_btn.connect_clicked(move |_| { { let mut s = st.borrow_mut(); s.image_zoom = (s.image_zoom - 0.15).clamp(0.45, 3.0); } reload_active_chapter(&st); }); }
-    { let st = Rc::clone(&state); zoom_in_btn.connect_clicked(move |_| { { let mut s = st.borrow_mut(); s.image_zoom = (s.image_zoom + 0.15).clamp(0.45, 3.0); } reload_active_chapter(&st); }); }
+    { let st = Rc::clone(&state); pdf_crop_chk.connect_toggled(move |b| { { let mut s = st.borrow_mut(); s.store.settings.pdf_auto_crop = b.is_active(); s.store.save(); } apply_live_settings(&st); }); }
+    {
+        let st = Rc::clone(&state);
+        pdf_reflow_chk.connect_toggled(move |b| {
+            let v = b.is_active();
+            let pdf_p = { let mut s = st.borrow_mut(); s.store.settings.pdf_reflow = v; s.store.save(); s.active_pdf_path.clone() };
+            if let Some(p) = pdf_p {
+                let pw = st.borrow().current_pdf_password.clone();
+                open_book_with_pw(&st, &p, pw);
+            } else {
+                reload_active_chapter(&st);
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        zoom_out_btn.connect_clicked(move |_| {
+            let eng = { let mut s = st.borrow_mut(); s.image_zoom = (s.image_zoom - 0.16).clamp(0.45, 4.0); s.active_engine };
+            if eng == ActiveEngine::NativePdf { st.borrow().native_pdf.adjust_zoom(-0.16); show_toast(&st, &format!("{}%", (st.borrow().native_pdf.get_zoom() * 100.0).round() as i32)); }
+            else if eng == ActiveEngine::NativeImage { apply_live_settings(&st); }
+            else { reload_active_chapter(&st); }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        zoom_in_btn.connect_clicked(move |_| {
+            let eng = { let mut s = st.borrow_mut(); s.image_zoom = (s.image_zoom + 0.16).clamp(0.45, 4.0); s.active_engine };
+            if eng == ActiveEngine::NativePdf { st.borrow().native_pdf.adjust_zoom(0.16); show_toast(&st, &format!("{}%", (st.borrow().native_pdf.get_zoom() * 100.0).round() as i32)); }
+            else if eng == ActiveEngine::NativeImage { apply_live_settings(&st); }
+            else { reload_active_chapter(&st); }
+        });
+    }
     {
         let st = Rc::clone(&state);
         pdf_tool_combo.connect_changed(move |c| {
             if let Some(id) = c.active_id() {
                 let tool = id.to_string();
-                let (wv, col) = { let mut s = st.borrow_mut(); s.active_pdf_tool = tool.clone(); (s.webview.clone(), s.active_draw_color.clone()) };
-                let w = if tool == "highlighter" { 14.0 } else { 2.5 };
-                let js = format!("if(window.setPdfTool) window.setPdfTool('{}', '{}', {});", tool, col, w);
-                wv.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+                let (eng, need_reload, wv_opt, col) = {
+                    let mut s = st.borrow_mut();
+                    let prev = s.active_pdf_tool.clone();
+                    s.active_pdf_tool = tool.clone();
+                    let is_pdf_scroll_mode = !s.store.settings.paginated
+                        && !s.store.settings.pdf_reflow
+                        && matches!(s.chapters.get(s.current_chapter).map(|ch| &ch.content), Some(ChapterContent::PdfPage(_)));
+                    let crossing_select = (prev == "select") != (tool == "select");
+                    (s.active_engine, is_pdf_scroll_mode && crossing_select && s.active_engine == ActiveEngine::WebKit, s.webview.clone(), s.active_draw_color.clone())
+                };
+                if eng == ActiveEngine::NativePdf {
+                    apply_live_settings(&st);
+                } else if need_reload {
+                    reload_active_chapter(&st);
+                } else if let Some(wv) = wv_opt {
+                    let w = if tool == "highlighter" { 14.0 } else { 2.5 };
+                    let js = format!("if(window.setPdfTool) window.setPdfTool('{}', '{}', {});", tool, col, w);
+                    wv.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+                }
             }
         });
     }
@@ -1076,10 +1236,14 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
         ink_color_combo.connect_changed(move |c| {
             if let Some(id) = c.active_id() {
                 let col = id.to_string();
-                let (wv, tool) = { let mut s = st.borrow_mut(); s.active_draw_color = col.clone(); (s.webview.clone(), s.active_pdf_tool.clone()) };
-                let w = if tool == "highlighter" || col.starts_with("rgba") { 14.0 } else { 2.5 };
-                let js = format!("if(window.setPdfTool) window.setPdfTool('{}', '{}', {});", tool, col, w);
-                wv.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+                let (eng, wv_opt, tool) = { let mut s = st.borrow_mut(); s.active_draw_color = col.clone(); (s.active_engine, s.webview.clone(), s.active_pdf_tool.clone()) };
+                if eng == ActiveEngine::NativePdf {
+                    apply_live_settings(&st);
+                } else if let Some(wv) = wv_opt {
+                    let w = if tool == "highlighter" || col.starts_with("rgba") { 14.0 } else { 2.5 };
+                    let js = format!("if(window.setPdfTool) window.setPdfTool('{}', '{}', {});", tool, col, w);
+                    wv.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+                }
             }
         });
     }
@@ -1097,7 +1261,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
                     s.store.save();
                 }
             }
-            reload_active_chapter(&st);
+            refresh_overlays_on_active(&st);
         });
     }
     {
@@ -1130,7 +1294,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
                     s.store.save();
                 }
             }
-            reload_active_chapter(&st);
+            refresh_overlays_on_active(&st);
         });
     }
     { let st = Rc::clone(&state); pdf_export_btn.connect_clicked(move |_| save_embedded_pdf_annotations(&st)); }
@@ -1147,6 +1311,40 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     }
     { let st = Rc::clone(&state); back_shelf_btn.connect_clicked(move |_| show_shelf(&st)); }
     { let st = Rc::clone(&state); toc_dock_btn.connect_clicked(move |_| { let s = st.borrow(); s.sidebar_nb.set_visible(!s.sidebar_nb.is_visible()); }); }
+    {
+        let st = Rc::clone(&state);
+        let ob = options_btn.clone();
+        aa_dock_btn.connect_clicked(move |_| {
+            st.borrow().header.show();
+            ob.set_active(!ob.is_active());
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        mode_dock_btn.connect_clicked(move |_| {
+            let pag = {
+                let mut s = st.borrow_mut();
+                s.store.settings.paginated = !s.store.settings.paginated;
+                s.store.save();
+                s.store.settings.paginated
+            };
+            apply_live_settings(&st);
+            show_toast(&st, if pag { "Paginated Flip Mode" } else { "Continuous Scroll Mode" });
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        undo_jump_btn.connect_clicked(move |_| {
+            let back = {
+                let mut s = st.borrow_mut();
+                s.undo_jump_btn.hide();
+                s.jump_back_page.take()
+            };
+            if let Some(pg) = back {
+                load_chapter(&st, pg, false, "");
+            }
+        });
+    }
     { let st = Rc::clone(&state); add_btn.connect_clicked(move |_| open_book_dialog(&st)); }
     { let st = Rc::clone(&state); import_folder_btn.connect_clicked(move |_| import_folder_dialog(&st)); }
     { let st = Rc::clone(&state); state.borrow().shelf_search.connect_search_changed(move |_| refresh_shelf(&st)); }
@@ -1164,14 +1362,18 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     {
         let st = Rc::clone(&state);
         clear_find_btn.connect_clicked(move |_| {
-            let is_pdf_img = {
+            let is_pdf_img_wk = {
                 let mut s = st.borrow_mut();
                 s.search_term.clear();
                 s.find_entry.set_text("");
-                s.webview.run_javascript("if(window.moonClearSearch) window.moonClearSearch();", None::<&gio::Cancellable>, |_| {});
-                matches!(s.chapters.get(s.current_chapter).map(|c| &c.content), Some(ChapterContent::PdfPage(_)) if !s.store.settings.pdf_reflow)
+                s.native_pdf.clear_search();
+                s.native_reflow.set_search_term("");
+                if let Some(ref wv) = s.webview {
+                    wv.run_javascript("if(window.moonClearSearch) window.moonClearSearch();", None::<&gio::Cancellable>, |_| {});
+                }
+                s.active_engine == ActiveEngine::WebKit && matches!(s.chapters.get(s.current_chapter).map(|c| &c.content), Some(ChapterContent::PdfPage(_)) if !s.store.settings.pdf_reflow)
             };
-            if is_pdf_img { reload_active_chapter(&st); }
+            if is_pdf_img_wk { reload_active_chapter(&st); }
         });
     }
     { let st = Rc::clone(&state); prev_page_btn.connect_clicked(move |_| step_page(&st, -1)); }
@@ -1189,14 +1391,17 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     {
         let st = Rc::clone(&state);
         state.borrow().day_night_btn.clone().connect_clicked(move |_| {
-            {
+            let next_theme = {
                 let mut s = st.borrow_mut();
                 let is_night = matches!(s.store.settings.theme.as_str(), "Nordic Slate" | "Twilight" | "Chocolate" | "AMOLED Night" | "High Contrast");
-                s.store.settings.theme = if is_night { "Warm Sepia".to_string() } else { "AMOLED Night".to_string() };
+                let nt = if is_night { "Warm Sepia" } else { "AMOLED Night" };
+                s.store.settings.theme = nt.to_string();
                 s.store.save();
-            }
+                nt.to_string()
+            };
             apply_reader_styles(&st);
-            reload_active_chapter(&st);
+            apply_live_settings(&st);
+            show_toast(&st, &next_theme);
         });
     }
 
@@ -1236,26 +1441,34 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
         window.connect_delete_event(move |_, _| {
             stop_tts(&st);
             stop_autoscroll(&st);
+            flush_pending_save(&st);
             st.borrow().store.save();
             glib::Propagation::Proceed
         });
     }
 
+    // Background disk cache prune (80 MB cap, keeps covers intact)
+    std::thread::spawn(|| {
+        prune_old_cache(80 * 1024 * 1024, None);
+    });
+
     {
         let st = Rc::clone(&state);
         glib::timeout_add_seconds_local(15, move || {
-            let show_rest = {
+            let (in_reader, show_rest) = {
                 let mut s = st.borrow_mut();
-                s.clock_label.set_text(&current_clock_string());
                 if s.root_stack.visible_child_name().as_deref() == Some("reader") {
+                    s.clock_label.set_text(&current_clock_string());
                     s.store.reading_seconds += 15;
                     s.session_reading_secs += 15;
-                    s.store.save();
                     let mins = s.store.settings.rest_reminder_mins;
-                    mins > 0 && s.session_reading_secs >= mins * 60
-                } else { false }
+                    (true, mins > 0 && s.session_reading_secs >= mins * 60)
+                } else { (false, false) }
             };
-            update_custom_status_bar(&st);
+            if in_reader {
+                schedule_save(&st);
+                update_custom_status_bar(&st);
+            }
             if show_rest { st.borrow_mut().session_reading_secs = 0; show_rest_reminder(&st); }
             glib::ControlFlow::Continue
         });
@@ -1268,6 +1481,50 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
 
     if let Some(path) = initial_file {
         if path.exists() { open_book_path(&state, &path); }
+    }
+}
+
+fn schedule_save(state: &Rc<RefCell<AppState>>) {
+    let mut s = state.borrow_mut();
+    if s.save_timer.is_some() { return; }
+    let st = Rc::clone(state);
+    let id = glib::timeout_add_local(std::time::Duration::from_millis(2500), move || {
+        {
+            let mut s_inner = st.borrow_mut();
+            s_inner.save_timer = None;
+            s_inner.store.save();
+        }
+        glib::ControlFlow::Break
+    });
+    s.save_timer = Some(id);
+}
+
+fn flush_pending_save(state: &Rc<RefCell<AppState>>) {
+    let mut s = state.borrow_mut();
+    if let Some(id) = s.save_timer.take() {
+        id.remove();
+        s.store.save();
+    }
+}
+
+fn evict_distant_pdf_pages(chapters: &mut [BookChapter], center_idx: usize, keep_radius: usize) {
+    for (i, ch) in chapters.iter_mut().enumerate() {
+        if i.abs_diff(center_idx) > keep_radius {
+            if let ChapterContent::PdfPage(p) = &mut ch.content {
+                if p.loaded || p.reflow_loaded {
+                    p.loaded = false;
+                    p.reflow_loaded = false;
+                    p.spans.clear();
+                    p.spans.shrink_to_fit();
+                    p.links.clear();
+                    p.links.shrink_to_fit();
+                    p.plain_text.clear();
+                    p.plain_text.shrink_to_fit();
+                    p.reflow_html.clear();
+                    p.reflow_html.shrink_to_fit();
+                }
+            }
+        }
     }
 }
 
@@ -1307,11 +1564,267 @@ fn update_custom_status_bar(state: &Rc<RefCell<AppState>>) {
     s.clock_label.set_visible(cfg.status_show_time);
 }
 
+fn show_toast(state: &Rc<RefCell<AppState>>, msg: &str) {
+    let mut s = state.borrow_mut();
+    if let Some(id) = s.toast_timer.take() { id.remove(); }
+    s.toast_lbl.set_text(msg);
+    s.toast_lbl.show();
+    let st = Rc::clone(state);
+    let id = glib::timeout_add_local(std::time::Duration::from_millis(2600), move || {
+        let mut si = st.borrow_mut();
+        si.toast_timer = None;
+        si.toast_lbl.hide();
+        glib::ControlFlow::Break
+    });
+    s.toast_timer = Some(id);
+}
+
+fn ensure_webview(state: &Rc<RefCell<AppState>>) -> WebView {
+    if let Some(wv) = state.borrow().webview.clone() {
+        return wv;
+    }
+    let wv = WebView::new();
+    if let Some(ctx) = wv.context() {
+        ctx.set_cache_model(CacheModel::DocumentViewer);
+    }
+    if let Some(ws) = WebViewExt::settings(&wv) {
+        ws.set_enable_page_cache(false);
+        ws.set_enable_smooth_scrolling(false);
+        ws.set_enable_webgl(false);
+        ws.set_enable_webaudio(false);
+        ws.set_enable_developer_extras(false);
+        ws.set_enable_dns_prefetching(false);
+        ws.set_enable_hyperlink_auditing(false);
+        ws.set_enable_write_console_messages_to_stdout(false);
+        ws.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Never);
+    }
+    wv.set_hexpand(true);
+    wv.set_vexpand(true);
+    wire_webview_bridge(&wv, state);
+    {
+        let mut s = state.borrow_mut();
+        s.reader_stack.add_named(&wv, "webkit");
+        wv.show();
+        s.webview = Some(wv.clone());
+    }
+    wv
+}
+
+fn wire_webview_bridge(webview: &WebView, state: &Rc<RefCell<AppState>>) {
+    let st = Rc::clone(state);
+    webview.connect_notify_local(Some("title"), move |wv, _| {
+        let Some(title_gs) = wv.title() else { return };
+        let title_str = title_gs.as_str();
+        if !title_str.starts_with("MOON:") { return; }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&title_str[5..]) else { return };
+        let cmd = val.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+        match cmd {
+            "metrics" => {
+                let page = val.get("page").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                let total = val.get("total").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
+                let offset = val.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let anchor = val.get("anchor").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                {
+                    let mut s = st.borrow_mut();
+                    s.current_page = page;
+                    s.total_pages = total;
+                    let total_chaps = s.chapters.len().max(1);
+                    let pct = (((s.current_chapter as f64 + (page as f64 / total as f64)) / total_chaps as f64) * 100.0)
+                        .round().clamp(0.0, 100.0) as u8;
+                    if let Some(ref bid) = s.current_book_id.clone() {
+                        if let Some(b) = s.store.books.get_mut(bid) {
+                            b.page = page;
+                            b.char_offset = offset;
+                            if !anchor.is_empty() { b.dom_anchor = anchor; }
+                            b.progress_pct = pct;
+                            b.last_opened = now_secs();
+                            b.last_opened_ms = now_millis();
+                        }
+                    }
+                }
+                schedule_save(&st);
+                update_custom_status_bar(&st);
+            }
+            "selection" => {
+                let txt = val.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let start = val.get("start").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let end = val.get("end").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let rect = val.get("pdf_rect").and_then(|arr| arr.as_array()).and_then(|a| {
+                    if a.len() == 4 { Some((a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0), a[2].as_f64().unwrap_or(0.0), a[3].as_f64().unwrap_or(0.0))) }
+                    else { None }
+                });
+                if !txt.trim().is_empty() {
+                    let mut s = st.borrow_mut();
+                    s.pending_sel = Some(PendingSelection { text: txt, start, end, pdf_rect: rect });
+                    s.hl_bar.show_all();
+                }
+            }
+            "ink_add" => {
+                if let Some(stroke_val) = val.get("stroke") {
+                    if let Ok(stroke) = serde_json::from_value::<InkStroke>(stroke_val.clone()) {
+                        let mut s = st.borrow_mut();
+                        if let Some(ref bid) = s.current_book_id.clone() {
+                            if let Some(b) = s.store.books.get_mut(bid) { b.ink_strokes.push(stroke); }
+                            s.store.save();
+                        }
+                    }
+                }
+            }
+            "shape_add" => {
+                if let Some(sv) = val.get("shape") {
+                    if let Ok(sh) = serde_json::from_value::<PdfShape>(sv.clone()) {
+                        let mut s = st.borrow_mut();
+                        if let Some(ref bid) = s.current_book_id.clone() {
+                            if let Some(b) = s.store.books.get_mut(bid) { b.pdf_shapes.push(sh); }
+                            s.store.save();
+                        }
+                    }
+                }
+            }
+            "shape_prompt" => {
+                let kind = val.get("kind").and_then(|v| v.as_str()).unwrap_or("stamp").to_string();
+                let color = val.get("color").and_then(|v| v.as_str()).unwrap_or("#dc2626").to_string();
+                let rect = val.get("rect").and_then(|arr| arr.as_array()).map(|a| {
+                    (a.first().and_then(|x| x.as_f64()).unwrap_or(0.2), a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.2),
+                     a.get(2).and_then(|x| x.as_f64()).unwrap_or(0.35), a.get(3).and_then(|x| x.as_f64()).unwrap_or(0.28))
+                }).unwrap_or((0.2, 0.2, 0.35, 0.28));
+                prompt_and_add_pdf_shape(&st, &kind, &color, rect);
+            }
+            "goto_page_idx" => {
+                if let Some(idx) = val.get("idx").and_then(|v| v.as_u64()) {
+                    load_chapter(&st, idx as usize, false, "");
+                }
+            }
+            "pdf_slot_need" => {
+                if let Some(idx) = val.get("idx").and_then(|v| v.as_u64()) {
+                    enqueue_pdf_scroll_slot(&st, idx as usize);
+                }
+            }
+            "pdf_scroll_metrics" => {
+                let p_idx = val.get("page_idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let total = val.get("total").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
+                {
+                    let mut s = st.borrow_mut();
+                    let clamped = p_idx.min(s.chapters.len().saturating_sub(1));
+                    s.current_chapter = clamped;
+                    s.current_page = clamped + 1;
+                    s.total_pages = total;
+                    s.updating_scrubber = true;
+                    s.scrubber.set_value((clamped + 1) as f64);
+                    s.updating_scrubber = false;
+                    let pct = (((clamped + 1) as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u8;
+                    if let Some(ref bid) = s.current_book_id.clone() {
+                        if let Some(b) = s.store.books.get_mut(bid) {
+                            b.chapter = clamped;
+                            b.page = 1;
+                            b.progress_pct = pct;
+                            b.last_opened = now_secs();
+                            b.last_opened_ms = now_millis();
+                        }
+                    }
+                    if clamped.abs_diff(s.last_evict_page) >= 4 {
+                        s.last_evict_page = clamped;
+                        evict_distant_pdf_pages(&mut s.chapters, clamped, 8);
+                    }
+                }
+                schedule_save(&st);
+                update_custom_status_bar(&st);
+            }
+            "zoom_delta" => {
+                let delta = val.get("delta").and_then(|v| v.as_i64()).unwrap_or(0) as f64;
+                if delta != 0.0 {
+                    {
+                        let mut s = st.borrow_mut();
+                        s.image_zoom = (s.image_zoom + delta * 0.15).clamp(0.45, 3.0);
+                    }
+                    reload_active_chapter(&st);
+                }
+            }
+            "open_uri" => {
+                if let Some(uri) = val.get("uri").and_then(|v| v.as_str()) {
+                    confirm_and_open_uri(&st, uri);
+                }
+            }
+            "tap_prev" => step_page(&st, -1),
+            "tap_next" => step_page(&st, 1),
+            "tap_center" => { st.borrow().hl_bar.hide(); toggle_reader_hud(&st); }
+            "next_chapter" => {
+                let (cur, tot) = { let s = st.borrow(); (s.current_chapter, s.chapters.len()) };
+                if cur + 1 < tot { load_chapter(&st, cur + 1, false, ""); }
+            }
+            "prev_chapter" => {
+                let cur = st.borrow().current_chapter;
+                if cur > 0 { load_chapter(&st, cur - 1, false, ""); }
+            }
+            "goto_href" => {
+                let href = val.get("href").and_then(|v| v.as_str()).unwrap_or("");
+                let (target_file, frag) = href.split_once('#').unwrap_or((href, ""));
+                let found_idx = st.borrow().chapters.iter().position(|c| !c.href_name.is_empty() && target_file.ends_with(&c.href_name));
+                if let Some(idx) = found_idx { load_chapter(&st, idx, false, frag); }
+            }
+            "find_next_chap" => find_next_chapter_in_book(&st),
+            _ => {}
+        }
+    });
+}
+
+fn refresh_overlays_on_active(state: &Rc<RefCell<AppState>>) {
+    let eng = state.borrow().active_engine;
+    if eng == ActiveEngine::NativePdf {
+        let s = state.borrow();
+        if let Some(ref bid) = s.current_book_id {
+            if let Some(b) = s.store.books.get(bid) {
+                s.native_pdf.set_overlays(b.highlights.clone(), b.ink_strokes.clone(), b.pdf_shapes.clone());
+            }
+        }
+    } else if eng == ActiveEngine::NativeReflow {
+        let s = state.borrow();
+        if let Some(ref bid) = s.current_book_id {
+            if let Some(b) = s.store.books.get(bid) {
+                s.native_reflow.set_highlights(b.highlights.clone());
+            }
+        }
+    } else {
+        reload_active_chapter(state);
+    }
+}
+
+fn apply_live_settings(state: &Rc<RefCell<AppState>>) {
+    let eng = {
+        let s = state.borrow();
+        match s.active_engine {
+            ActiveEngine::NativePdf => {
+                s.native_pdf.apply_settings(&s.store.settings, s.image_zoom, &s.active_pdf_tool, &s.active_draw_color);
+            }
+            ActiveEngine::NativeReflow => {
+                s.native_reflow.apply_settings(&s.store.settings);
+            }
+            ActiveEngine::NativeImage => {
+                s.native_image.apply_settings(&s.store.settings, s.image_zoom);
+            }
+            _ => {}
+        }
+        s.active_engine
+    };
+    if eng == ActiveEngine::WebKit {
+        reload_active_chapter(state);
+    }
+}
+
 fn toggle_reader_hud(state: &Rc<RefCell<AppState>>) {
     let mut s = state.borrow_mut();
     s.hud_visible = !s.hud_visible;
     s.bottom_dock.set_visible(s.hud_visible);
-    if s.hud_visible { s.sidebar_nb.show(); } else { s.sidebar_nb.hide(); }
+    s.header.set_visible(s.hud_visible);
+    if s.hud_visible {
+        s.sidebar_nb.show();
+        if s.active_engine == ActiveEngine::NativePdf || matches!(s.chapters.get(s.current_chapter).map(|c| &c.content), Some(ChapterContent::PdfPage(_))) {
+            s.pdf_bar.show();
+        }
+    } else {
+        s.sidebar_nb.hide();
+        s.pdf_bar.hide();
+    }
 }
 
 fn show_rest_reminder(state: &Rc<RefCell<AppState>>) {
@@ -1348,7 +1861,7 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
     let theme_combo = gtk::ComboBoxText::new();
     for t in THEMES { theme_combo.append(Some(t.name), t.name); }
     theme_combo.set_active_id(Some(&settings.theme));
-    { let st = Rc::clone(state); theme_combo.connect_changed(move |c| { if let Some(id) = c.active_id() { { let mut s = st.borrow_mut(); s.store.settings.theme = id.to_string(); s.store.save(); } apply_reader_styles(&st); reload_active_chapter(&st); } }); }
+    { let st = Rc::clone(state); theme_combo.connect_changed(move |c| { if let Some(id) = c.active_id() { { let mut s = st.borrow_mut(); s.store.settings.theme = id.to_string(); s.store.save(); } apply_reader_styles(&st); apply_live_settings(&st); } }); }
     grid.attach(&theme_combo, 1, row, 1, 1);
 
     row += 1;
@@ -1356,7 +1869,7 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
     let tex_combo = gtk::ComboBoxText::new();
     for tx in ["None", "Old Parchment", "Warm Leather", "Light Wood Grain", "Starry Night", "Custom Image"] { tex_combo.append(Some(tx), tx); }
     tex_combo.set_active_id(Some(&settings.bg_texture));
-    { let st = Rc::clone(state); tex_combo.connect_changed(move |c| { if let Some(id) = c.active_id() { { let mut s = st.borrow_mut(); s.store.settings.bg_texture = id.to_string(); s.store.save(); } reload_active_chapter(&st); } }); }
+    { let st = Rc::clone(state); tex_combo.connect_changed(move |c| { if let Some(id) = c.active_id() { { let mut s = st.borrow_mut(); s.store.settings.bg_texture = id.to_string(); s.store.save(); } apply_live_settings(&st); } }); }
     grid.attach(&tex_combo, 1, row, 1, 1);
 
     row += 1;
@@ -1372,7 +1885,7 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
                 if let Some(p) = dlg.filename() {
                     { let mut s = st.borrow_mut(); s.store.settings.custom_bg_image = p.to_string_lossy().to_string(); s.store.settings.bg_texture = "Custom Image".to_string(); s.store.save(); }
                     tc.set_active_id(Some("Custom Image"));
-                    reload_active_chapter(&st);
+                    apply_live_settings(&st);
                 }
             }
             dlg.close();
@@ -1380,7 +1893,7 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
     }
     let tex_op_sp = gtk::SpinButton::with_range(5.0, 85.0, 5.0);
     tex_op_sp.set_value(settings.texture_opacity as f64);
-    { let st = Rc::clone(state); tex_op_sp.connect_value_changed(move |sp| { { let mut s = st.borrow_mut(); s.store.settings.texture_opacity = sp.value() as i32; s.store.save(); } reload_active_chapter(&st); }); }
+    { let st = Rc::clone(state); tex_op_sp.connect_value_changed(move |sp| { { let mut s = st.borrow_mut(); s.store.settings.texture_opacity = sp.value() as i32; s.store.save(); } apply_live_settings(&st); }); }
     tex_row.pack_start(&pick_bg_btn, false, false, 0);
     tex_row.pack_start(&tex_op_sp, true, true, 0);
     grid.attach(&tex_row, 1, row, 1, 1);
@@ -1395,7 +1908,7 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
         let st = Rc::clone(state); let bg_e = bg_entry.clone(); let fg_e = fg_entry.clone(); let tc = theme_combo.clone();
         apply_custom_btn.connect_clicked(move |_| {
             { let mut s = st.borrow_mut(); s.store.settings.custom_bg = bg_e.text().trim().to_string(); s.store.settings.custom_fg = fg_e.text().trim().to_string(); s.store.settings.theme = "Custom".to_string(); s.store.save(); }
-            tc.set_active_id(Some("Custom")); apply_reader_styles(&st); reload_active_chapter(&st);
+            tc.set_active_id(Some("Custom")); apply_reader_styles(&st); apply_live_settings(&st);
         });
     }
     custom_box.pack_start(&bg_entry, true, true, 0); custom_box.pack_start(&fg_entry, true, true, 0); custom_box.pack_start(&apply_custom_btn, false, false, 0);
@@ -1406,8 +1919,8 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
     let eye_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let bl_sp = gtk::SpinButton::with_range(0.0, 75.0, 5.0); bl_sp.set_value(settings.blue_light_filter as f64);
     let bright_sp = gtk::SpinButton::with_range(35.0, 100.0, 5.0); bright_sp.set_value(settings.brightness as f64);
-    { let st = Rc::clone(state); bl_sp.connect_value_changed(move |sp| { { let mut s = st.borrow_mut(); s.store.settings.blue_light_filter = sp.value() as i32; s.store.save(); } apply_reader_styles(&st); reload_active_chapter(&st); }); }
-    { let st = Rc::clone(state); bright_sp.connect_value_changed(move |sp| { { let mut s = st.borrow_mut(); s.store.settings.brightness = sp.value() as i32; s.store.save(); } apply_reader_styles(&st); reload_active_chapter(&st); }); }
+    { let st = Rc::clone(state); bl_sp.connect_value_changed(move |sp| { { let mut s = st.borrow_mut(); s.store.settings.blue_light_filter = sp.value() as i32; s.store.save(); } apply_reader_styles(&st); apply_live_settings(&st); }); }
+    { let st = Rc::clone(state); bright_sp.connect_value_changed(move |sp| { { let mut s = st.borrow_mut(); s.store.settings.brightness = sp.value() as i32; s.store.save(); } apply_reader_styles(&st); apply_live_settings(&st); }); }
     eye_box.pack_start(&bl_sp, true, true, 0); eye_box.pack_start(&bright_sp, true, true, 0);
     grid.attach(&eye_box, 1, row, 1, 1);
 
@@ -1417,7 +1930,7 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
     let font_combo = gtk::ComboBoxText::new();
     for f in ["Serif", "Sans", "Georgia", "Liberation Serif", "Ubuntu", "Monospace"] { font_combo.append(Some(f), f); }
     font_combo.set_active_id(Some(&settings.font_family));
-    { let st = Rc::clone(state); font_combo.connect_changed(move |c| { if let Some(id) = c.active_id() { { let mut s = st.borrow_mut(); s.store.settings.font_family = id.to_string(); s.store.settings.custom_font_path.clear(); s.store.save(); } reload_active_chapter(&st); } }); }
+    { let st = Rc::clone(state); font_combo.connect_changed(move |c| { if let Some(id) = c.active_id() { { let mut s = st.borrow_mut(); s.store.settings.font_family = id.to_string(); s.store.settings.custom_font_path.clear(); s.store.save(); } apply_live_settings(&st); } }); }
     let pick_font_btn = gtk::Button::with_label("TTF/OTF");
     {
         let st = Rc::clone(state);
@@ -1426,9 +1939,9 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
             let dlg = gtk::FileChooserDialog::with_buttons(Some("Select TTF/OTF Font"), Some(&win), gtk::FileChooserAction::Open, &[("Reset", gtk::ResponseType::Reject), ("Cancel", gtk::ResponseType::Cancel), ("Use", gtk::ResponseType::Accept)]);
             let r = dlg.run();
             if r == gtk::ResponseType::Accept {
-                if let Some(p) = dlg.filename() { { let mut s = st.borrow_mut(); s.store.settings.custom_font_path = p.to_string_lossy().to_string(); s.store.save(); } reload_active_chapter(&st); }
+                if let Some(p) = dlg.filename() { { let mut s = st.borrow_mut(); s.store.settings.custom_font_path = p.to_string_lossy().to_string(); s.store.save(); } apply_live_settings(&st); }
             } else if r == gtk::ResponseType::Reject {
-                { let mut s = st.borrow_mut(); s.store.settings.custom_font_path.clear(); s.store.save(); } reload_active_chapter(&st);
+                { let mut s = st.borrow_mut(); s.store.settings.custom_font_path.clear(); s.store.save(); } apply_live_settings(&st);
             }
             dlg.close();
         });
@@ -1442,9 +1955,9 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
     let fsize = gtk::SpinButton::with_range(12.0, 38.0, 1.0); fsize.set_value(settings.font_size as f64);
     let lspace = gtk::SpinButton::with_range(0.0, 24.0, 2.0); lspace.set_value(settings.line_spacing as f64);
     let margin_sp = gtk::SpinButton::with_range(16.0, 160.0, 4.0); margin_sp.set_value(settings.margin_px as f64);
-    { let st = Rc::clone(state); fsize.connect_value_changed(move |sp| { { let mut s = st.borrow_mut(); s.store.settings.font_size = sp.value() as i32; s.store.save(); } reload_active_chapter(&st); }); }
-    { let st = Rc::clone(state); lspace.connect_value_changed(move |sp| { { let mut s = st.borrow_mut(); s.store.settings.line_spacing = sp.value() as i32; s.store.save(); } reload_active_chapter(&st); }); }
-    { let st = Rc::clone(state); margin_sp.connect_value_changed(move |sp| { { let mut s = st.borrow_mut(); s.store.settings.margin_px = sp.value() as i32; s.store.save(); } reload_active_chapter(&st); }); }
+    { let st = Rc::clone(state); fsize.connect_value_changed(move |sp| { { let mut s = st.borrow_mut(); s.store.settings.font_size = sp.value() as i32; s.store.save(); } apply_live_settings(&st); }); }
+    { let st = Rc::clone(state); lspace.connect_value_changed(move |sp| { { let mut s = st.borrow_mut(); s.store.settings.line_spacing = sp.value() as i32; s.store.save(); } apply_live_settings(&st); }); }
+    { let st = Rc::clone(state); margin_sp.connect_value_changed(move |sp| { { let mut s = st.borrow_mut(); s.store.settings.margin_px = sp.value() as i32; s.store.save(); } apply_live_settings(&st); }); }
     typo_box.pack_start(&fsize, true, true, 0); typo_box.pack_start(&lspace, true, true, 0); typo_box.pack_start(&margin_sp, true, true, 0);
     grid.attach(&typo_box, 1, row, 1, 1);
 
@@ -1457,8 +1970,8 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
     let anim_combo = gtk::ComboBoxText::new();
     for a in ["Slide", "Fade", "Instant"] { anim_combo.append(Some(a), a); }
     anim_combo.set_active_id(Some(&settings.page_anim));
-    { let st = Rc::clone(state); just_combo.connect_changed(move |c| { if let Some(id) = c.active_id() { { let mut s = st.borrow_mut(); s.store.settings.justify = id.to_string(); s.store.save(); } reload_active_chapter(&st); } }); }
-    { let st = Rc::clone(state); anim_combo.connect_changed(move |c| { if let Some(id) = c.active_id() { { let mut s = st.borrow_mut(); s.store.settings.page_anim = id.to_string(); s.store.save(); } reload_active_chapter(&st); } }); }
+    { let st = Rc::clone(state); just_combo.connect_changed(move |c| { if let Some(id) = c.active_id() { { let mut s = st.borrow_mut(); s.store.settings.justify = id.to_string(); s.store.save(); } apply_live_settings(&st); } }); }
+    { let st = Rc::clone(state); anim_combo.connect_changed(move |c| { if let Some(id) = c.active_id() { { let mut s = st.borrow_mut(); s.store.settings.page_anim = id.to_string(); s.store.save(); } apply_live_settings(&st); } }); }
     aa_box.pack_start(&just_combo, true, true, 0); aa_box.pack_start(&anim_combo, true, true, 0);
     grid.attach(&aa_box, 1, row, 1, 1);
 
@@ -1467,8 +1980,8 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
     let tts_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let sleep_sp = gtk::SpinButton::with_range(0.0, 180.0, 15.0); sleep_sp.set_value(settings.tts_sleep_mins as f64);
     let tts_r = gtk::SpinButton::with_range(-50.0, 50.0, 10.0); tts_r.set_value(settings.tts_rate as f64);
-    { let st = Rc::clone(state); sleep_sp.connect_value_changed(move |sp| { let mut s = st.borrow_mut(); s.store.settings.tts_sleep_mins = sp.value() as i32; s.store.save(); }); }
-    { let st = Rc::clone(state); tts_r.connect_value_changed(move |sp| { let mut s = st.borrow_mut(); s.store.settings.tts_rate = sp.value() as i32; s.store.save(); }); }
+    { let st = Rc::clone(state); sleep_sp.connect_value_changed(move |sp| { { let mut s = st.borrow_mut(); s.store.settings.tts_sleep_mins = sp.value() as i32; } schedule_save(&st); }); }
+    { let st = Rc::clone(state); tts_r.connect_value_changed(move |sp| { { let mut s = st.borrow_mut(); s.store.settings.tts_rate = sp.value() as i32; } schedule_save(&st); }); }
     tts_box.pack_start(&sleep_sp, true, true, 0); tts_box.pack_start(&tts_r, true, true, 0);
     grid.attach(&tts_box, 1, row, 1, 1);
 
@@ -1476,9 +1989,9 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
     grid.attach(&gtk::Label::new(Some("Translate Lang / Rest (m)")), 0, row, 1, 1);
     let tr_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let lang_e = gtk::Entry::new(); lang_e.set_width_chars(5); lang_e.set_text(&settings.translate_lang);
-    { let st = Rc::clone(state); lang_e.connect_changed(move |e| { let mut s = st.borrow_mut(); s.store.settings.translate_lang = e.text().trim().to_string(); s.store.save(); }); }
+    { let st = Rc::clone(state); lang_e.connect_changed(move |e| { { let mut s = st.borrow_mut(); s.store.settings.translate_lang = e.text().trim().to_string(); } schedule_save(&st); }); }
     let rest_sp = gtk::SpinButton::with_range(0.0, 120.0, 15.0); rest_sp.set_value(settings.rest_reminder_mins as f64);
-    { let st = Rc::clone(state); rest_sp.connect_value_changed(move |sp| { let mut s = st.borrow_mut(); s.store.settings.rest_reminder_mins = sp.value() as i32; s.store.save(); }); }
+    { let st = Rc::clone(state); rest_sp.connect_value_changed(move |sp| { { let mut s = st.borrow_mut(); s.store.settings.rest_reminder_mins = sp.value() as i32; } schedule_save(&st); }); }
     tr_box.pack_start(&lang_e, true, true, 0); tr_box.pack_start(&rest_sp, true, true, 0);
     grid.attach(&tr_box, 1, row, 1, 1);
 
@@ -1490,11 +2003,34 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
         grid.attach(&chk, 0, *row, 2, 1);
     };
 
-    { let st = Rc::clone(state); add_chk(&mut row, "Use Embedded Publisher CSS Fonts", settings.use_publisher_fonts, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.use_publisher_fonts = v; s.store.save(); } reload_active_chapter(&st); })); }
-    { let st = Rc::clone(state); add_chk(&mut row, "Paginated Mode (off = Continuous Scroll)", settings.paginated, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.paginated = v; s.store.save(); } reload_active_chapter(&st); })); }
-    { let st = Rc::clone(state); add_chk(&mut row, "Two-Page Open Book Spread", settings.dual_page, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.dual_page = v; s.store.save(); } reload_active_chapter(&st); })); }
-    { let st = Rc::clone(state); add_chk(&mut row, "Book Drop-Caps & First-Line Indent", settings.drop_caps, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.drop_caps = v; s.store.save(); } reload_active_chapter(&st); })); }
-    { let st = Rc::clone(state); add_chk(&mut row, "Reading Ruler Spotlight", settings.reading_ruler, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.reading_ruler = v; s.store.save(); } reload_active_chapter(&st); })); }
+    { let st = Rc::clone(state); add_chk(&mut row, "Use Embedded Publisher CSS Fonts", settings.use_publisher_fonts, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.use_publisher_fonts = v; s.store.save(); } apply_live_settings(&st); })); }
+    { let st = Rc::clone(state); add_chk(&mut row, "Paginated Mode (off = Continuous Scroll)", settings.paginated, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.paginated = v; s.store.save(); } apply_live_settings(&st); })); }
+    { let st = Rc::clone(state); add_chk(&mut row, "Two-Page Open Book Spread", settings.dual_page, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.dual_page = v; s.store.save(); } apply_live_settings(&st); })); }
+    { let st = Rc::clone(state); add_chk(&mut row, "Book Drop-Caps & First-Line Indent", settings.drop_caps, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.drop_caps = v; s.store.save(); } apply_live_settings(&st); })); }
+    { let st = Rc::clone(state); add_chk(&mut row, "Reading Ruler Spotlight", settings.reading_ruler, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.reading_ruler = v; s.store.save(); } apply_live_settings(&st); })); }
+    {
+        let st = Rc::clone(state);
+        add_chk(&mut row, "Rich Web Mode (Complex CSS · Uses More RAM)", settings.prefer_rich_web, Box::new(move |v| {
+            let pdf_p = {
+                let mut s = st.borrow_mut();
+                s.store.settings.prefer_rich_web = v;
+                s.store.save();
+                if !v {
+                    if let Some(wv) = s.webview.take() {
+                        s.reader_stack.remove(&wv);
+                    }
+                }
+                s.active_pdf_path.clone()
+            };
+            if let Some(p) = pdf_p {
+                let pw = st.borrow().current_pdf_password.clone();
+                open_book_with_pw(&st, &p, pw);
+            } else {
+                reload_active_chapter(&st);
+            }
+            show_toast(&st, if v { "Rich Web Mode Enabled" } else { "Native Fast Mode (<100MB RAM)" });
+        }));
+    }
     { let st = Rc::clone(state); add_chk(&mut row, "Status: Show Mini Bar", settings.show_status_bar, Box::new(move |v| { let mut s = st.borrow_mut(); s.status_bar.set_visible(v); s.store.settings.show_status_bar = v; s.store.save(); })); }
     { let st = Rc::clone(state); add_chk(&mut row, "Status Widget: Title + Chapter", settings.status_show_title, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.status_show_title = v; s.store.save(); } update_custom_status_bar(&st); })); }
     { let st = Rc::clone(state); add_chk(&mut row, "Status Widget: Battery % + ETA", settings.status_show_battery, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.status_show_battery = v; s.store.settings.status_show_eta = v; s.store.save(); } update_custom_status_bar(&st); })); }
@@ -1524,8 +2060,11 @@ fn apply_reader_styles(state: &Rc<RefCell<AppState>>) {
          #moon-drawer {{ background-color: #1e293b; color: #f8fafc; border-right: 1px solid #0f172a; }} \
          #moon-drawer button {{ background: transparent; color: #e2e8f0; border: none; padding: 8px 10px; border-radius: 4px; }} \
          #moon-drawer button:hover {{ background-color: #334155; }} \
-         #moon-bottom-dock {{ background-color: #1e293b; color: #f8fafc; }} \
-         #moon-bottom-dock button {{ color: #f8fafc; background: #334155; border: none; border-radius: 4px; padding: 5px 10px; }} \
+         #moon-bottom-dock {{ background-color: rgba(18,24,38,0.96); color: #f8fafc; border-top: 1px solid rgba(255,255,255,0.08); }} \
+         #moon-bottom-dock button {{ color: #e2e8f0; background: #293548; border: none; border-radius: 6px; padding: 5px 10px; font-weight: 500; }} \
+         #moon-bottom-dock button:hover {{ background-color: #3b4b63; color: #ffffff; }} \
+         #moon-undo-jump {{ background-color: #0284c7; color: #ffffff; border-radius: 6px; padding: 3px 9px; font-size: 11px; }} \
+         #moon-toast {{ background-color: rgba(15,23,42,0.92); color: #f8fafc; border-radius: 8px; padding: 5px 14px; font-size: 12px; border: 1px solid rgba(148,163,184,0.28); }} \
          #moon-status-bar {{ background-color: {bg}; color: {fg}; border-top: 1px solid rgba(128,128,128,0.22); font-size: 11px; }} \
          {shelf}",
         bg = bg_hex, fg = fg_hex, shelf = shelf_css
@@ -1807,12 +2346,33 @@ fn populate_rules_lists(lb1: &gtk::ListBox, lb2: &gtk::ListBox, state: &Rc<RefCe
 fn show_shelf(state: &Rc<RefCell<AppState>>) {
     stop_tts(state);
     stop_autoscroll(state);
+    flush_pending_save(state);
     let book_opt = {
-        let s = state.borrow();
+        let mut s = state.borrow_mut();
+        s.header.show();
         s.header.set_title(Some("Moon+ Reader Pro"));
         s.header.set_subtitle(Some("My Shelf"));
-        s.pdf_bar.hide(); s.hl_bar.hide();
+        s.pdf_bar.hide(); s.hl_bar.hide(); s.undo_jump_btn.hide();
         s.root_stack.set_visible_child_name("shelf");
+        // Release active book & drop WebKit2GTK completely on shelf return (<100MB RAM!)
+        s.pdf_scroll_active = false;
+        s.pdf_slot_queue.clear();
+        s.active_engine = ActiveEngine::None;
+        s.active_pdf_path = None;
+        s.jump_back_page = None;
+        s.native_pdf.close();
+        s.native_reflow.clear();
+        s.native_image.clear();
+        if let Some(wv) = s.webview.take() {
+            s.reader_stack.remove(&wv);
+        }
+        s.chapters.clear();
+        s.chapters.shrink_to_fit();
+        s.toc.clear();
+        s.toc.shrink_to_fit();
+        s.footnotes.clear();
+        s.footnotes.shrink_to_fit();
+        s.toc_store.clear();
         if s.store.settings.auto_sync_prompt {
             s.current_book_id.as_ref().and_then(|id| s.store.books.get(id)).cloned()
         } else { None }
@@ -1856,14 +2416,16 @@ fn trigger_async_close_sync_hint(state: &Rc<RefCell<AppState>>, book: BookEntry)
 }
 
 fn refresh_shelf(state: &Rc<RefCell<AppState>>) {
-    let (flow, query, mode, is_list, mut books) = {
-        let s = state.borrow();
-        (s.shelf_flow.clone(), s.shelf_search.text().trim().to_ascii_lowercase(), s.active_shelf_mode.clone(), s.store.settings.shelf_view == "List", s.store.books.values().cloned().collect::<Vec<_>>())
+    let (flow, query, mode, is_list, mut books, my_gen) = {
+        let mut s = state.borrow_mut();
+        s.cover_gen = s.cover_gen.wrapping_add(1);
+        (s.shelf_flow.clone(), s.shelf_search.text().trim().to_ascii_lowercase(), s.active_shelf_mode.clone(), s.store.settings.shelf_view == "List", s.store.books.values().cloned().collect::<Vec<_>>(), s.cover_gen)
     };
     for child in flow.children() { flow.remove(&child); }
     flow.set_max_children_per_line(if is_list { 1 } else { 5 });
     books.sort_by(|a, b| b.last_opened.cmp(&a.last_opened));
     let mut count = 0;
+    let mut pending_covers: Vec<(String, String, i32, i32, gtk::Image)> = Vec::new();
 
     for book in books {
         if !query.is_empty() && !book.title.to_ascii_lowercase().contains(&query) && !book.author.to_ascii_lowercase().contains(&query) && !book.format.to_ascii_lowercase().contains(&query) { continue; }
@@ -1873,8 +2435,19 @@ fn refresh_shelf(state: &Rc<RefCell<AppState>>) {
         card.set_widget_name("moon-book-card"); card.set_border_width(10);
         if !is_list { card.set_size_request(175, 232); }
 
-        if let Some(pb) = book.cover_path.as_ref().and_then(|cp| Pixbuf::from_file_at_scale(cp, if is_list { 48 } else { 116 }, if is_list { 68 } else { 140 }, true).ok()) {
-            card.pack_start(&gtk::Image::from_pixbuf(Some(&pb)), false, false, 0);
+        let cw = if is_list { 48 } else { 116 };
+        let ch = if is_list { 68 } else { 140 };
+        if let Some(ref cp) = book.cover_path {
+            let cache_key = format!("{}:{}", cp, if is_list { "L" } else { "G" });
+            let cached = state.borrow().cover_cache.get(&cache_key).cloned();
+            if let Some(pb) = cached {
+                card.pack_start(&gtk::Image::from_pixbuf(Some(&pb)), false, false, 0);
+            } else {
+                let img = gtk::Image::new();
+                img.set_size_request(cw, ch);
+                card.pack_start(&img, false, false, 0);
+                pending_covers.push((cache_key, cp.clone(), cw, ch, img));
+            }
         }
 
         let info_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -1913,6 +2486,26 @@ fn refresh_shelf(state: &Rc<RefCell<AppState>>) {
         lbl.set_margin_top(40); flow.add(&lbl);
     }
     flow.show_all();
+
+    // Decode uncached shelf covers one per idle tick so spinning HDDs never freeze UI
+    if !pending_covers.is_empty() {
+        let st_cov = Rc::clone(state);
+        let idx = Rc::new(RefCell::new(0usize));
+        glib::idle_add_local(move || {
+            if st_cov.borrow().cover_gen != my_gen { return glib::ControlFlow::Break; }
+            let cur = *idx.borrow();
+            if cur >= pending_covers.len() { return glib::ControlFlow::Break; }
+            *idx.borrow_mut() = cur + 1;
+            let (ref key, ref path, w, h, ref img) = pending_covers[cur];
+            if let Ok(pb) = Pixbuf::from_file_at_scale(path, w, h, true) {
+                img.set_from_pixbuf(Some(&pb));
+                let mut s = st_cov.borrow_mut();
+                if s.cover_cache.len() > 80 { s.cover_cache.clear(); }
+                s.cover_cache.insert(key.clone(), pb);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
 }
 
 fn set_android_alias_dialog(state: &Rc<RefCell<AppState>>, bid: &str) {
@@ -2060,8 +2653,31 @@ fn open_book_path(state: &Rc<RefCell<AppState>>, path: &Path) {
 fn open_book_with_pw(state: &Rc<RefCell<AppState>>, path: &Path, pw_opt: Option<String>) {
     stop_tts(state);
     stop_autoscroll(state);
-    {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let use_native_pdf = {
         let s = state.borrow();
+        ext == "pdf" && !s.store.settings.prefer_rich_web && !s.store.settings.pdf_reflow
+    };
+    if use_native_pdf {
+        let bid = book_id_for_path(path);
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "PDF".to_string());
+        let saved_page = {
+            let mut s = state.borrow_mut();
+            s.active_pdf_path = Some(path.to_path_buf());
+            s.current_pdf_password = pw_opt.clone();
+            s.current_book_id = Some(bid.clone());
+            s.header.set_subtitle(Some(&format!("Opening {}...", name)));
+            s.status_label.set_text("Opening native vector PDF engine...");
+            s.store.books.get(&bid).map(|b| b.chapter).unwrap_or(0)
+        };
+        let pw_str = pw_opt.unwrap_or_default();
+        state.borrow().native_pdf.open(path, &pw_str, saved_page);
+        return;
+    }
+
+    {
+        let mut s = state.borrow_mut();
+        s.active_pdf_path = if ext == "pdf" { Some(path.to_path_buf()) } else { None };
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Book".to_string());
         s.header.set_subtitle(Some(&format!("Opening {}...", name)));
         s.status_label.set_text("Preparing book layout & pages...");
@@ -2086,6 +2702,127 @@ fn open_book_with_pw(state: &Rc<RefCell<AppState>>, path: &Path, pw_opt: Option<
         finish_open_book(&st, &path_ui, pw_ui.clone(), res);
         glib::ControlFlow::Break
     });
+}
+
+fn on_native_pdf_opened(state: &Rc<RefCell<AppState>>, res: Result<(usize, String, String, Vec<TocEntry>), String>) {
+    let path_opt = state.borrow().active_pdf_path.clone();
+    let Some(path) = path_opt else { return; };
+    let (n_pages, raw_title, raw_author, toc) = match res {
+        Ok(ok) => ok,
+        Err(err) => {
+            let lo = err.to_ascii_lowercase();
+            if lo.contains("password") || lo.contains("encrypt") {
+                let win = state.borrow().window.clone();
+                let dlg = gtk::Dialog::with_buttons(Some("Password-Protected PDF"), Some(&win), gtk::DialogFlags::MODAL, &[("Cancel", gtk::ResponseType::Cancel), ("Unlock", gtk::ResponseType::Ok)]);
+                let area = dlg.content_area(); area.set_border_width(12);
+                let e = gtk::Entry::new(); e.set_visibility(false); e.set_placeholder_text(Some("Enter PDF password..."));
+                area.pack_start(&e, true, true, 0); dlg.show_all();
+                let resp = dlg.run();
+                let pw = e.text().to_string();
+                dlg.close();
+                if resp == gtk::ResponseType::Ok {
+                    open_book_with_pw(state, &path, Some(pw));
+                } else {
+                    state.borrow().header.set_subtitle(Some("My Shelf"));
+                }
+            } else {
+                // Graceful fallback to legacy MuPDF+WebKit loader for unusual PDFs
+                let pw = state.borrow().current_pdf_password.clone();
+                let mut s = state.borrow_mut();
+                s.store.settings.prefer_rich_web = true;
+                drop(s);
+                open_book_with_pw(state, &path, pw);
+                show_toast(state, "Opened via compatibility PDF engine");
+            }
+            return;
+        }
+    };
+
+    let title = if raw_title.trim().is_empty() {
+        path.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled PDF".to_string())
+    } else { raw_title };
+    let author = if raw_author.trim().is_empty() { "PDF Document".to_string() } else { raw_author };
+    let bid = book_id_for_path(&path);
+    let fhash = content_fingerprint(&path);
+    let cdir = cache_dir().join(&bid).join("mupdf");
+
+    let (saved_chap, book_snapshot, hls, inks, shapes) = {
+        let mut s = state.borrow_mut();
+        let entry = s.store.books.entry(bid.clone()).or_insert_with(|| BookEntry {
+            id: bid.clone(), content_hash: fhash.clone(), path: path.to_string_lossy().to_string(),
+            title: title.clone(), author: author.clone(), format: "PDF".to_string(),
+            cover_path: None, last_opened: now_secs(), last_opened_ms: now_millis(), ..Default::default()
+        });
+        if entry.content_hash.is_empty() { entry.content_hash = fhash; }
+        entry.title = title.clone();
+        entry.author = author.clone();
+        entry.format = "PDF".to_string();
+        entry.last_opened = now_secs();
+        entry.last_opened_ms = now_millis();
+        let chap = entry.chapter.min(n_pages.saturating_sub(1));
+        let snap = entry.clone();
+        let h = entry.highlights.clone();
+        let k = entry.ink_strokes.clone();
+        let sh = entry.pdf_shapes.clone();
+
+        s.current_book_id = Some(bid);
+        s.active_engine = ActiveEngine::NativePdf;
+        s.pdf_scroll_active = false;
+        s.pdf_slot_queue.clear();
+        s.jump_back_page = None;
+        s.undo_jump_btn.hide();
+        s.chapters = (0..n_pages).map(|i| BookChapter {
+            title: format!("Page {}", i + 1),
+            href_name: format!("page_{}.pdf", i + 1),
+            content: ChapterContent::PdfPage(PdfPageData {
+                page_num: i + 1,
+                image_path: cdir.join(format!("p_{}.png", i + 1)),
+                pdf_path: path.clone(),
+                cache_dir: cdir.clone(),
+                loaded: false,
+                reflow_loaded: false,
+                use_mutool: true,
+                crop_box: (0.0, 0.0, 1.0, 1.0),
+                spans: Vec::new(),
+                links: Vec::new(),
+                plain_text: String::new(),
+                reflow_html: String::new(),
+            }),
+        }).collect();
+        s.toc = toc;
+        s.footnotes.clear();
+        s.current_chapter = chap;
+        s.current_page = chap + 1;
+        s.total_pages = n_pages.max(1);
+        s.active_pdf_tool = "select".to_string();
+        s.pdf_tool_combo.set_active_id(Some("select"));
+        s.pdf_bar.show();
+        s.hl_bar.hide();
+        s.header.set_title(Some(&title));
+        s.header.set_subtitle(Some(&author));
+        s.reader_stack.set_visible_child_name("native_pdf");
+        s.root_stack.set_visible_child_name("reader");
+        s.updating_scrubber = true;
+        s.scrubber.set_range(1.0, (n_pages.max(2)) as f64);
+        s.scrubber.set_value((chap + 1) as f64);
+        s.updating_scrubber = false;
+        s.native_pdf.apply_settings(&s.store.settings, s.image_zoom, &s.active_pdf_tool, &s.active_draw_color);
+        s.native_pdf.set_overlays(h.clone(), k.clone(), sh.clone());
+        s.store.save();
+        (chap, snap, h, k, sh)
+    };
+    let _ = (hls, inks, shapes);
+
+    populate_nested_toc(state);
+    refresh_bookmarks(state);
+    refresh_highlights(state);
+    state.borrow().native_pdf.goto_page(saved_chap);
+    update_custom_status_bar(state);
+    show_toast(state, &format!("Native PDF ready · {} pages", n_pages));
+
+    if state.borrow().store.settings.auto_sync_prompt {
+        check_open_cloud_prompt(state, book_snapshot);
+    }
 }
 
 fn finish_open_book(state: &Rc<RefCell<AppState>>, path: &Path, pw_used: Option<String>, res: Result<LoadedBook, String>) {
@@ -2143,6 +2880,9 @@ fn finish_open_book(state: &Rc<RefCell<AppState>>, path: &Path, pw_used: Option<
 
         s.current_book_id = Some(bid);
         s.current_pdf_password = pw_used;
+        s.page_load_seq = s.page_load_seq.wrapping_add(1);
+        s.pdf_scroll_active = false;
+        s.pdf_slot_queue.clear();
         s.chapters = loaded.chapters;
         s.toc = loaded.toc;
         s.footnotes = loaded.footnotes;
@@ -2232,12 +2972,270 @@ fn populate_nested_toc(state: &Rc<RefCell<AppState>>) {
 }
 
 fn reload_active_chapter(state: &Rc<RefCell<AppState>>) {
-    let (has_ch, cur) = { let s = state.borrow(); (!s.chapters.is_empty(), s.current_chapter) };
+    let (has_ch, cur) = {
+        let mut s = state.borrow_mut();
+        s.pdf_scroll_active = false;
+        s.pdf_slot_queue.clear();
+        (!s.chapters.is_empty(), s.current_chapter)
+    };
     if has_ch { load_chapter(state, cur, true, ""); }
 }
 
 fn load_chapter(state: &Rc<RefCell<AppState>>, idx: usize, use_saved_anchor: bool, fragment: &str) {
     load_chapter_at(state, idx, None, use_saved_anchor, fragment);
+}
+
+fn merge_page_annots(store: &mut LibraryStore, book_id: &Option<String>, annots: SinglePageAnnots) -> bool {
+    let Some(ref bid) = book_id else { return false; };
+    let Some(b) = store.books.get_mut(bid) else { return false; };
+    let mut changed = false;
+    for h in annots.highlights {
+        if !b.highlights.iter().any(|x| x.chapter == h.chapter && x.pdf_rect == h.pdf_rect && x.text == h.text) {
+            b.highlights.push(h);
+            changed = true;
+        }
+    }
+    for k in annots.inks {
+        if !b.ink_strokes.iter().any(|x| x.page == k.page && x.points == k.points) {
+            b.ink_strokes.push(k);
+            changed = true;
+        }
+    }
+    for sh in annots.shapes {
+        if !b.pdf_shapes.iter().any(|x| x.page == sh.page && x.kind == sh.kind && x.rect == sh.rect) {
+            b.pdf_shapes.push(sh);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn prefetch_adjacent_pdf_pages(state: &Rc<RefCell<AppState>>, cur_idx: usize) {
+    let (book_id, pw_opt, jobs) = {
+        let s = state.borrow();
+        let mut jobs: Vec<(usize, PdfPageData)> = Vec::new();
+        let mut candidates = Vec::new();
+        if cur_idx + 1 < s.chapters.len() { candidates.push(cur_idx + 1); }
+        if cur_idx > 0 { candidates.push(cur_idx - 1); }
+        for ni in candidates {
+            if let ChapterContent::PdfPage(ref p) = s.chapters[ni].content {
+                if !p.loaded {
+                    jobs.push((ni, p.clone()));
+                }
+            }
+        }
+        (s.current_book_id.clone(), s.current_pdf_password.clone(), jobs)
+    };
+    if jobs.is_empty() { return; }
+
+    let done = Arc::new(Mutex::new(None::<Vec<(usize, PdfPageData, SinglePageAnnots)>>));
+    let done_bg = Arc::clone(&done);
+    std::thread::spawn(move || {
+        let mut results = Vec::with_capacity(jobs.len());
+        for (ni, mut p) in jobs {
+            let ann = ensure_pdf_page_loaded(&mut p, pw_opt.as_deref(), false);
+            results.push((ni, p, ann));
+        }
+        *done_bg.lock().unwrap() = Some(results);
+    });
+
+    let st_ui = Rc::clone(state);
+    glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
+        let Some(results) = done.lock().unwrap().take() else {
+            return glib::ControlFlow::Continue;
+        };
+        let added = {
+            let mut s = st_ui.borrow_mut();
+            if s.current_book_id != book_id {
+                false
+            } else {
+                let mut any = false;
+                for (ni, p, ann) in results {
+                    if ni < s.chapters.len() && matches!(s.chapters[ni].content, ChapterContent::PdfPage(_)) {
+                        s.chapters[ni].content = ChapterContent::PdfPage(p);
+                    }
+                    if merge_page_annots(&mut s.store, &book_id, ann) {
+                        any = true;
+                    }
+                }
+                if any { s.store.save(); }
+                any
+            }
+        };
+        if added { refresh_highlights(&st_ui); }
+        glib::ControlFlow::Break
+    });
+}
+
+fn enqueue_pdf_scroll_slot(state: &Rc<RefCell<AppState>>, idx: usize) {
+    let ready_js = {
+        let mut s = state.borrow_mut();
+        if !s.pdf_scroll_active || idx >= s.chapters.len() { return; }
+        let loaded_js = match &s.chapters[idx].content {
+            ChapterContent::PdfPage(p) if p.loaded => {
+                let hls = s.current_book_id.as_ref()
+                    .and_then(|bid| s.store.books.get(bid))
+                    .map(|b| b.highlights.as_slice())
+                    .unwrap_or(&[]);
+                Some(pdf_slot_payload_js(p, &s.store.settings, hls))
+            }
+            ChapterContent::PdfPage(_) => None,
+            _ => return,
+        };
+        if let Some(js) = loaded_js {
+            s.webview.clone().map(|wv| (wv, js))
+        } else {
+            if !s.pdf_slot_queue.contains(&idx) {
+                s.pdf_slot_queue.push(idx);
+            }
+            None
+        }
+    };
+    if let Some((wv, js)) = ready_js {
+        wv.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+        return;
+    }
+    pump_pdf_scroll_queue(state);
+}
+
+fn pump_pdf_scroll_queue(state: &Rc<RefCell<AppState>>) {
+    let mut ready_batch: Vec<(WebView, String)> = Vec::new();
+    let job = {
+        let mut s = state.borrow_mut();
+        if s.pdf_slot_busy || !s.pdf_scroll_active { return; }
+        let mut picked = None;
+        while !s.pdf_slot_queue.is_empty() {
+            let idx = s.pdf_slot_queue.remove(0);
+            if idx >= s.chapters.len() || idx.abs_diff(s.current_chapter) > 5 { continue; }
+            match &s.chapters[idx].content {
+                ChapterContent::PdfPage(p) if p.loaded => {
+                    let hls = s.current_book_id.as_ref()
+                        .and_then(|bid| s.store.books.get(bid))
+                        .map(|b| b.highlights.as_slice())
+                        .unwrap_or(&[]);
+                    let js = pdf_slot_payload_js(p, &s.store.settings, hls);
+                    if let Some(wv) = s.webview.clone() {
+                        ready_batch.push((wv, js));
+                    }
+                }
+                ChapterContent::PdfPage(p) => {
+                    picked = Some((idx, p.clone(), s.current_pdf_password.clone(), s.current_book_id.clone()));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if picked.is_some() { s.pdf_slot_busy = true; }
+        picked
+    };
+
+    for (wv, js) in ready_batch {
+        wv.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+    }
+
+    let Some((idx, mut page_data, pw_opt, book_id)) = job else { return; };
+    let slot = Arc::new(Mutex::new(None::<(PdfPageData, SinglePageAnnots)>));
+    let slot_bg = Arc::clone(&slot);
+    std::thread::spawn(move || {
+        let ann = ensure_pdf_page_loaded(&mut page_data, pw_opt.as_deref(), false);
+        *slot_bg.lock().unwrap() = Some((page_data, ann));
+    });
+
+    let st_ui = Rc::clone(state);
+    glib::timeout_add_local(std::time::Duration::from_millis(40), move || {
+        let Some((loaded_page, ann)) = slot.lock().unwrap().take() else {
+            return glib::ControlFlow::Continue;
+        };
+        let (inject, added) = {
+            let mut s = st_ui.borrow_mut();
+            s.pdf_slot_busy = false;
+            if s.current_book_id != book_id {
+                (None, false)
+            } else {
+                if idx < s.chapters.len() && matches!(s.chapters[idx].content, ChapterContent::PdfPage(_)) {
+                    s.chapters[idx].content = ChapterContent::PdfPage(loaded_page);
+                }
+                let added = merge_page_annots(&mut s.store, &book_id, ann);
+                if added { s.store.save(); }
+                let inj = if s.pdf_scroll_active {
+                    if let Some(ChapterContent::PdfPage(p)) = s.chapters.get(idx).map(|c| &c.content) {
+                        let hls = book_id.as_ref()
+                            .and_then(|bid| s.store.books.get(bid))
+                            .map(|b| b.highlights.as_slice())
+                            .unwrap_or(&[]);
+                        s.webview.clone().map(|wv| (wv, pdf_slot_payload_js(p, &s.store.settings, hls)))
+                    } else { None }
+                } else { None };
+                (inj, added)
+            }
+        };
+        if added { refresh_highlights(&st_ui); }
+        if let Some((wv, js)) = inject {
+            wv.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+        }
+        pump_pdf_scroll_queue(&st_ui);
+        glib::ControlFlow::Break
+    });
+}
+
+fn prefetch_adjacent_lazy_image(state: &Rc<RefCell<AppState>>, cur_idx: usize) {
+    let (book_id, next_job) = {
+        let s = state.borrow();
+        let ni = cur_idx + 1;
+        let job = if ni < s.chapters.len() {
+            match &s.chapters[ni].content {
+                ChapterContent::LazyImage(img) if !img.loaded => Some((ni, img.clone())),
+                _ => None,
+            }
+        } else { None };
+        (s.current_book_id.clone(), job)
+    };
+    let Some((ni, mut img)) = next_job else { return; };
+    let slot = Arc::new(Mutex::new(None::<LazyImageData>));
+    let slot_bg = Arc::clone(&slot);
+    std::thread::spawn(move || {
+        ensure_lazy_image_loaded(&mut img);
+        *slot_bg.lock().unwrap() = Some(img);
+    });
+    let st_ui = Rc::clone(state);
+    glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
+        let Some(loaded) = slot.lock().unwrap().take() else {
+            return glib::ControlFlow::Continue;
+        };
+        let mut s = st_ui.borrow_mut();
+        if s.current_book_id == book_id && ni < s.chapters.len() && matches!(s.chapters[ni].content, ChapterContent::LazyImage(_)) {
+            s.chapters[ni].content = ChapterContent::LazyImage(loaded);
+        }
+        glib::ControlFlow::Break
+    });
+}
+
+enum LoadAction {
+    JumpScroll(WebView, String),
+    OpenScrollShell(WebView, String),
+    LoadImmediate(WebView, String, bool),
+    LoadPdfAsync {
+        seq: u64,
+        page_data: PdfPageData,
+        pw_opt: Option<String>,
+        do_reflow: bool,
+        hls: Vec<Highlight>,
+        inks: Vec<InkStroke>,
+        shapes: Vec<PdfShape>,
+        init_off: usize,
+        init_anchor: String,
+        frag: String,
+    },
+    LoadLazyImageAsync {
+        seq: u64,
+        img_data: LazyImageData,
+        hls: Vec<Highlight>,
+        inks: Vec<InkStroke>,
+        shapes: Vec<PdfShape>,
+        init_off: usize,
+        init_anchor: String,
+        frag: String,
+    },
 }
 
 fn load_chapter_at(
@@ -2247,9 +3245,117 @@ fn load_chapter_at(
     use_saved_anchor: bool,
     fragment: &str,
 ) {
-    let out_uri_opt = {
+    // Fast native path for Poppler PDF (zero WebKit, zero mutool fork!)
+    let native_pdf_fast = {
+        let s = state.borrow();
+        s.active_engine == ActiveEngine::NativePdf && !s.store.settings.prefer_rich_web && !s.store.settings.pdf_reflow
+    };
+    if native_pdf_fast {
+        let total = {
+            let mut s = state.borrow_mut();
+            if s.chapters.is_empty() || idx >= s.chapters.len() { return; }
+            s.current_chapter = idx;
+            s.current_page = idx + 1;
+            s.updating_scrubber = true;
+            s.scrubber.set_value((idx + 1) as f64);
+            s.updating_scrubber = false;
+            s.hl_bar.hide();
+            s.reader_stack.set_visible_child_name("native_pdf");
+            s.native_pdf.goto_page(idx);
+            s.chapters.len()
+        };
+        let _ = total;
+        schedule_save(state);
+        update_custom_status_bar(state);
+        return;
+    }
+
+    // Fast native paths for Reflow Text (EPUB/MOBI/FB2/DOCX/MD/TXT) & Images (CBZ/DJVU)
+    let prefer_web = state.borrow().store.settings.prefer_rich_web;
+    if !prefer_web {
+        let native_route = {
+            let mut s = state.borrow_mut();
+            if s.chapters.is_empty() || idx >= s.chapters.len() { return; }
+            s.current_chapter = idx;
+            s.updating_scrubber = true;
+            s.scrubber.set_value((idx + 1) as f64);
+            s.updating_scrubber = false;
+            s.hl_bar.hide();
+            let (hls, init_off) = if let Some(ref bid) = s.current_book_id {
+                if let Some(b) = s.store.books.get(bid) {
+                    let off = override_pos.as_ref().map(|(o, _)| *o).unwrap_or(if use_saved_anchor { b.char_offset } else { 0 });
+                    (b.highlights.clone(), off)
+                } else { (Vec::new(), 0) }
+            } else { (Vec::new(), 0) };
+
+            match &s.chapters[idx].content {
+                ChapterContent::HtmlInline { html, .. } => {
+                    s.active_engine = ActiveEngine::NativeReflow;
+                    s.reader_stack.set_visible_child_name("native_reflow");
+                    s.native_reflow.load_html(idx, html, init_off, &s.store.settings, hls, &s.search_term);
+                    Some(1u8)
+                }
+                ChapterContent::HtmlFile { path, .. } => {
+                    let raw = fs::read_to_string(path).unwrap_or_default();
+                    s.active_engine = ActiveEngine::NativeReflow;
+                    s.reader_stack.set_visible_child_name("native_reflow");
+                    s.native_reflow.load_html(idx, &raw, init_off, &s.store.settings, hls, &s.search_term);
+                    Some(1u8)
+                }
+                ChapterContent::ImagePath(p) => {
+                    s.active_engine = ActiveEngine::NativeImage;
+                    s.reader_stack.set_visible_child_name("native_image");
+                    s.native_image.apply_settings(&s.store.settings, s.image_zoom);
+                    s.native_image.show_path(idx, s.chapters.len(), p.clone());
+                    s.current_page = idx + 1;
+                    s.total_pages = s.chapters.len().max(1);
+                    Some(2u8)
+                }
+                ChapterContent::LazyImage(img) if img.loaded => {
+                    s.active_engine = ActiveEngine::NativeImage;
+                    s.reader_stack.set_visible_child_name("native_image");
+                    s.native_image.apply_settings(&s.store.settings, s.image_zoom);
+                    s.native_image.show_path(idx, s.chapters.len(), img.image_path.clone());
+                    s.current_page = idx + 1;
+                    s.total_pages = s.chapters.len().max(1);
+                    Some(2u8)
+                }
+                ChapterContent::LazyImage(img) => {
+                    let img_c = img.clone();
+                    let tot = s.chapters.len();
+                    s.active_engine = ActiveEngine::NativeImage;
+                    s.reader_stack.set_visible_child_name("native_image");
+                    s.native_image.apply_settings(&s.store.settings, s.image_zoom);
+                    s.current_page = idx + 1;
+                    s.total_pages = tot.max(1);
+                    let st_ld = Rc::clone(state);
+                    s.native_image.show_lazy(idx, tot, img_c, Box::new(move |loaded| {
+                        let mut si = st_ld.borrow_mut();
+                        if idx < si.chapters.len() && matches!(si.chapters[idx].content, ChapterContent::LazyImage(_)) {
+                            si.chapters[idx].content = ChapterContent::LazyImage(loaded);
+                        }
+                    }));
+                    Some(2u8)
+                }
+                _ => None,
+            }
+        };
+        if native_route.is_some() {
+            schedule_save(state);
+            update_custom_status_bar(state);
+            return;
+        }
+    }
+
+    // Legacy / Rich Web Mode / PDF Reflow path (lazily initializes WebKit2GTK on demand!)
+    let wv_lazy = ensure_webview(state);
+    let action = {
         let mut s = state.borrow_mut();
         if s.chapters.is_empty() || idx >= s.chapters.len() { return; }
+        s.active_engine = ActiveEngine::WebKit;
+        s.reader_stack.set_visible_child_name("webkit");
+        s.page_load_seq = s.page_load_seq.wrapping_add(1);
+        let seq = s.page_load_seq;
         s.current_chapter = idx;
         s.updating_scrubber = true;
         s.scrubber.set_value((idx + 1) as f64);
@@ -2269,19 +3375,182 @@ fn load_chapter_at(
                 (b.highlights.clone(), b.ink_strokes.clone(), b.pdf_shapes.clone(), off, anc)
             } else { (Vec::new(), Vec::new(), Vec::new(), 0, String::new()) }
         } else { (Vec::new(), Vec::new(), Vec::new(), 0, String::new()) };
-        s.store.save();
+        if idx.abs_diff(s.last_evict_page) >= 4 {
+            s.last_evict_page = idx;
+            evict_distant_pdf_pages(&mut s.chapters, idx, 8);
+        }
 
-        let chap_len = chapter_plain_text(&s.chapters[idx]).len();
-        s.current_chapter_chars = chap_len;
-        let chap = &s.chapters[idx];
-        let out_path = write_reader_document(
-            chap, idx, &s.store.settings, &s.store.replace_rules, &hls, &inks, &shapes,
-            &s.footnotes, &s.search_term, init_off, &init_anchor, fragment,
-            s.image_zoom, &s.active_pdf_tool,
-        );
-        (s.webview.clone(), format!("file://{}", out_path.display()))
+        let use_pdf_scroll = !s.store.settings.paginated
+            && !s.store.settings.pdf_reflow
+            && s.active_pdf_tool == "select"
+            && matches!(&s.chapters[idx].content, ChapterContent::PdfPage(_));
+
+        if use_pdf_scroll {
+            s.current_page = idx + 1;
+            s.total_pages = s.chapters.len().max(1);
+            if s.pdf_scroll_active {
+                LoadAction::JumpScroll(
+                    wv_lazy.clone(),
+                    format!("if(window.moonScrollToPdfPage) window.moonScrollToPdfPage({});", idx),
+                )
+            } else {
+                s.pdf_scroll_active = true;
+                s.pdf_slot_queue.clear();
+                let out_path = write_pdf_scroll_shell(
+                    s.chapters.len(), idx, &s.store.settings, s.image_zoom, &s.search_term,
+                );
+                LoadAction::OpenScrollShell(wv_lazy.clone(), format!("file://{}", out_path.display()))
+            }
+        } else {
+            s.pdf_scroll_active = false;
+            s.pdf_slot_queue.clear();
+            let need_reflow = s.store.settings.pdf_reflow;
+            let lazy_pdf_opt = match &s.chapters[idx].content {
+                ChapterContent::PdfPage(p) if !p.loaded || (need_reflow && !p.reflow_loaded) => {
+                    Some((p.clone(), s.current_pdf_password.clone(), need_reflow))
+                }
+                _ => None,
+            };
+            let lazy_img_opt = match &s.chapters[idx].content {
+                ChapterContent::LazyImage(img) if !img.loaded => Some(img.clone()),
+                _ => None,
+            };
+
+            if let Some((page_data, pw_opt, do_reflow)) = lazy_pdf_opt {
+                s.status_label.set_text(&format!("Rendering page {}...", idx + 1));
+                LoadAction::LoadPdfAsync {
+                    seq, page_data, pw_opt, do_reflow, hls, inks, shapes,
+                    init_off, init_anchor, frag: fragment.to_string(),
+                }
+            } else if let Some(img_data) = lazy_img_opt {
+                s.status_label.set_text(&format!("Rendering page {}...", idx + 1));
+                LoadAction::LoadLazyImageAsync {
+                    seq, img_data, hls, inks, shapes,
+                    init_off, init_anchor, frag: fragment.to_string(),
+                }
+            } else {
+                let is_pdf = matches!(&s.chapters[idx].content, ChapterContent::PdfPage(_));
+                let chap_len = chapter_plain_text(&s.chapters[idx]).len();
+                s.current_chapter_chars = chap_len;
+                let chap = &s.chapters[idx];
+                let out_path = write_reader_document(
+                    chap, idx, &s.store.settings, &s.store.replace_rules, &hls, &inks, &shapes,
+                    &s.footnotes, &s.search_term, init_off, &init_anchor, fragment,
+                    s.image_zoom, &s.active_pdf_tool,
+                );
+                LoadAction::LoadImmediate(wv_lazy.clone(), format!("file://{}", out_path.display()), is_pdf)
+            }
+        }
     };
-    out_uri_opt.0.load_uri(&out_uri_opt.1);
+
+    schedule_save(state);
+
+    match action {
+        LoadAction::JumpScroll(wv, js) => {
+            wv.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+            update_custom_status_bar(state);
+        }
+        LoadAction::OpenScrollShell(wv, uri) => {
+            wv.load_uri(&uri);
+            update_custom_status_bar(state);
+        }
+        LoadAction::LoadImmediate(wv, uri, is_pdf) => {
+            wv.load_uri(&uri);
+            if is_pdf {
+                prefetch_adjacent_pdf_pages(state, idx);
+            } else {
+                prefetch_adjacent_lazy_image(state, idx);
+            }
+        }
+        LoadAction::LoadLazyImageAsync { seq, mut img_data, hls, inks, shapes, init_off, init_anchor, frag } => {
+            let slot = Arc::new(Mutex::new(None::<LazyImageData>));
+            let slot_bg = Arc::clone(&slot);
+            std::thread::spawn(move || {
+                ensure_lazy_image_loaded(&mut img_data);
+                *slot_bg.lock().unwrap() = Some(img_data);
+            });
+            let st_ui = Rc::clone(state);
+            glib::timeout_add_local(std::time::Duration::from_millis(40), move || {
+                let Some(loaded_img) = slot.lock().unwrap().take() else {
+                    return glib::ControlFlow::Continue;
+                };
+                let uri_opt = {
+                    let mut s = st_ui.borrow_mut();
+                    if idx < s.chapters.len() && matches!(s.chapters[idx].content, ChapterContent::LazyImage(_)) {
+                        s.chapters[idx].content = ChapterContent::LazyImage(loaded_img);
+                    }
+                    if s.page_load_seq != seq || idx >= s.chapters.len() {
+                        None
+                    } else {
+                        s.current_chapter_chars = 0;
+                        let chap = &s.chapters[idx];
+                        let out_path = write_reader_document(
+                            chap, idx, &s.store.settings, &s.store.replace_rules, &hls, &inks, &shapes,
+                            &s.footnotes, &s.search_term, init_off, &init_anchor, &frag,
+                            s.image_zoom, &s.active_pdf_tool,
+                        );
+                        s.webview.clone().map(|wv| (wv, format!("file://{}", out_path.display())))
+                    }
+                };
+                if let Some((wv, uri)) = uri_opt {
+                    wv.load_uri(&uri);
+                    update_custom_status_bar(&st_ui);
+                    prefetch_adjacent_lazy_image(&st_ui, idx);
+                }
+                glib::ControlFlow::Break
+            });
+        }
+        LoadAction::LoadPdfAsync { seq, mut page_data, pw_opt, do_reflow, hls, inks, shapes, init_off, init_anchor, frag } => {
+            let slot = Arc::new(Mutex::new(None::<(PdfPageData, SinglePageAnnots)>));
+            let slot_bg = Arc::clone(&slot);
+            std::thread::spawn(move || {
+                let annots = ensure_pdf_page_loaded(&mut page_data, pw_opt.as_deref(), do_reflow);
+                *slot_bg.lock().unwrap() = Some((page_data, annots));
+            });
+            let st_ui = Rc::clone(state);
+            glib::timeout_add_local(std::time::Duration::from_millis(40), move || {
+                let Some((loaded_page, annots)) = slot.lock().unwrap().take() else {
+                    return glib::ControlFlow::Continue;
+                };
+                let (uri_opt, should_prefetch, added) = {
+                    let mut s = st_ui.borrow_mut();
+                    if idx < s.chapters.len() && matches!(s.chapters[idx].content, ChapterContent::PdfPage(_)) {
+                        s.chapters[idx].content = ChapterContent::PdfPage(loaded_page);
+                    }
+                    let bid = s.current_book_id.clone();
+                    let added = merge_page_annots(&mut s.store, &bid, annots);
+                    if added { s.store.save(); }
+                    if s.page_load_seq != seq || idx >= s.chapters.len() {
+                        (None, false, added)
+                    } else {
+                        let (use_hls, use_inks, use_shapes) = if let Some(ref b_id) = bid {
+                            if let Some(b) = s.store.books.get(b_id) {
+                                (b.highlights.clone(), b.ink_strokes.clone(), b.pdf_shapes.clone())
+                            } else { (hls.clone(), inks.clone(), shapes.clone()) }
+                        } else { (hls.clone(), inks.clone(), shapes.clone()) };
+                        let chap_len = chapter_plain_text(&s.chapters[idx]).len();
+                        s.current_chapter_chars = chap_len;
+                        let chap = &s.chapters[idx];
+                        let out_path = write_reader_document(
+                            chap, idx, &s.store.settings, &s.store.replace_rules, &use_hls, &use_inks, &use_shapes,
+                            &s.footnotes, &s.search_term, init_off, &init_anchor, &frag,
+                            s.image_zoom, &s.active_pdf_tool,
+                        );
+                        (s.webview.clone().map(|wv| (wv, format!("file://{}", out_path.display()))), true, added)
+                    }
+                };
+                if added { refresh_highlights(&st_ui); }
+                if let Some((wv, uri)) = uri_opt {
+                    wv.load_uri(&uri);
+                    update_custom_status_bar(&st_ui);
+                }
+                if should_prefetch {
+                    prefetch_adjacent_pdf_pages(&st_ui, idx);
+                }
+                glib::ControlFlow::Break
+            });
+        }
+    }
 }
 
 fn prompt_and_add_pdf_shape(state: &Rc<RefCell<AppState>>, kind: &str, color: &str, rect: (f64, f64, f64, f64)) {
@@ -2306,7 +3575,7 @@ fn prompt_and_add_pdf_shape(state: &Rc<RefCell<AppState>>, kind: &str, color: &s
                 s.store.save();
             }
         }
-        reload_active_chapter(state);
+        refresh_overlays_on_active(state);
     }
 }
 
@@ -2341,32 +3610,61 @@ fn save_embedded_pdf_annotations(state: &Rc<RefCell<AppState>>) {
         let ok = res.is_ok();
         let msg = res.unwrap_or_else(|e| e);
         if ok && out_p == src {
-            let _ = fs::remove_file(cache_dir().join(&book.id).join("mupdf").join(".mupdf_v4"));
+            let _ = fs::remove_dir_all(cache_dir().join(&book.id).join("mupdf"));
             let new_hash = content_fingerprint(&src);
             let mut s = state.borrow_mut();
+            for ch in &mut s.chapters {
+                if let ChapterContent::PdfPage(p) = &mut ch.content {
+                    p.loaded = false;
+                    p.reflow_loaded = false;
+                    p.spans.clear();
+                    p.plain_text.clear();
+                    p.reflow_html.clear();
+                }
+            }
             if let Some(b) = s.store.books.get_mut(&book.id) {
                 b.content_hash = new_hash;
             }
+            let reopen = if s.active_engine == ActiveEngine::NativePdf { Some(s.current_chapter) } else { None };
             s.store.save();
+            if let Some(pg) = reopen {
+                s.native_pdf.open(&src, pw.as_deref().unwrap_or(""), pg);
+            }
         }
         state.borrow().status_label.set_text(&msg);
     }
 }
 
 fn step_page(state: &Rc<RefCell<AppState>>, delta: i32) {
-    let (is_pdf_or_img, cur_chap, tot_chaps, wv) = {
+    let (eng, scroll_mode, is_pdf_or_img, cur_chap, tot_chaps, wv_opt) = {
         let mut s = state.borrow_mut();
         s.store.pages_turned += 1;
         let is_img = matches!(s.chapters.get(s.current_chapter).map(|c| &c.content), Some(ChapterContent::PdfPage(_)) if !s.store.settings.pdf_reflow)
-            || matches!(s.chapters.get(s.current_chapter).map(|c| &c.content), Some(ChapterContent::ImagePath(_)));
-        (is_img, s.current_chapter, s.chapters.len(), s.webview.clone())
+            || matches!(s.chapters.get(s.current_chapter).map(|c| &c.content), Some(ChapterContent::LazyImage(_)) | Some(ChapterContent::ImagePath(_)));
+        (s.active_engine, s.pdf_scroll_active, is_img, s.current_chapter, s.chapters.len(), s.webview.clone())
     };
+    if eng == ActiveEngine::NativePdf {
+        state.borrow().native_pdf.step_page(delta);
+        return;
+    }
+    if eng == ActiveEngine::NativeReflow {
+        state.borrow().native_reflow.step_page(delta);
+        return;
+    }
+    if scroll_mode {
+        if let Some(wv) = wv_opt {
+            wv.run_javascript(&format!("if(window.moonTurnPage) window.moonTurnPage({});", delta), None::<&gio::Cancellable>, |_| {});
+        }
+        return;
+    }
     if is_pdf_or_img {
         let next = (cur_chap as i32) + delta;
         if next >= 0 && (next as usize) < tot_chaps { load_chapter(state, next as usize, false, ""); }
         return;
     }
-    wv.run_javascript(&format!("if(window.moonTurnPage) window.moonTurnPage({});", delta), None::<&gio::Cancellable>, |_| {});
+    if let Some(wv) = wv_opt {
+        wv.run_javascript(&format!("if(window.moonTurnPage) window.moonTurnPage({});", delta), None::<&gio::Cancellable>, |_| {});
+    }
 }
 
 fn add_bookmark(state: &Rc<RefCell<AppState>>) {
@@ -2466,7 +3764,7 @@ fn add_highlight(state: &Rc<RefCell<AppState>>, color: &str, ask_note: bool) {
         s.pending_sel = None; s.hl_bar.hide();
     }
     refresh_highlights(state);
-    reload_active_chapter(state);
+    refresh_overlays_on_active(state);
 }
 
 fn create_quote_card_from_selection(state: &Rc<RefCell<AppState>>) {
@@ -2686,26 +3984,82 @@ fn export_mrexpt_dialog(state: &Rc<RefCell<AppState>>) {
 }
 
 fn find_next_in_book(state: &Rc<RefCell<AppState>>) {
-    let (term, is_fixed_pdf, wv) = {
+    let (eng, term, is_fixed_pdf, wv_opt) = {
         let mut s = state.borrow_mut();
         let term = s.find_entry.text().trim().to_string();
         if term.is_empty() { return; }
         s.search_term = term.clone();
         let fixed = matches!(s.chapters.get(s.current_chapter).map(|c| &c.content), Some(ChapterContent::PdfPage(_)) if !s.store.settings.pdf_reflow)
-            || matches!(s.chapters.get(s.current_chapter).map(|c| &c.content), Some(ChapterContent::ImagePath(_)));
-        (term, fixed, s.webview.clone())
+            || matches!(s.chapters.get(s.current_chapter).map(|c| &c.content), Some(ChapterContent::LazyImage(_)) | Some(ChapterContent::ImagePath(_)));
+        (s.active_engine, term, fixed, s.webview.clone())
     };
+    if eng == ActiveEngine::NativePdf {
+        state.borrow().native_pdf.search(&term, true);
+        return;
+    }
+    if eng == ActiveEngine::NativeReflow {
+        state.borrow().native_reflow.set_search_term(&term);
+        find_next_chapter_in_book(state);
+        return;
+    }
     if is_fixed_pdf {
         find_next_chapter_in_book(state);
         return;
     }
-    if let Ok(q_json) = serde_json::to_string(&term) {
-        let js = format!("if(window.moonFindNext) window.moonFindNext({});", q_json);
-        wv.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+    if let Some(wv) = wv_opt {
+        if let Ok(q_json) = serde_json::to_string(&term) {
+            let js = format!("if(window.moonFindNext) window.moonFindNext({});", q_json);
+            wv.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+        }
     }
 }
 
 fn find_next_chapter_in_book(state: &Rc<RefCell<AppState>>) {
+    let pdf_search_opt = {
+        let mut s = state.borrow_mut();
+        let term = s.find_entry.text().trim().to_string();
+        if term.is_empty() { return; }
+        s.search_term = term.clone();
+        if let Some(ChapterContent::PdfPage(p)) = s.chapters.first().map(|c| &c.content) {
+            s.status_label.set_text("Searching PDF...");
+            Some((p.pdf_path.clone(), s.current_pdf_password.clone(), term, s.current_chapter, s.current_book_id.clone()))
+        } else {
+            None
+        }
+    };
+
+    if let Some((pdf_path, pw_opt, term, cur_idx, book_id)) = pdf_search_opt {
+        let slot = Arc::new(Mutex::new(None::<Option<usize>>));
+        let slot_bg = Arc::clone(&slot);
+        let q_bg = term.clone();
+        std::thread::spawn(move || {
+            let found = search_pdf_streaming(&pdf_path, pw_opt.as_deref(), &q_bg, cur_idx);
+            *slot_bg.lock().unwrap() = Some(found);
+        });
+        let st_ui = Rc::clone(state);
+        glib::timeout_add_local(std::time::Duration::from_millis(60), move || {
+            let Some(found_opt) = slot.lock().unwrap().take() else {
+                return glib::ControlFlow::Continue;
+            };
+            let jump_to = {
+                let s = st_ui.borrow();
+                if s.current_book_id != book_id || s.search_term != term {
+                    None
+                } else if let Some(pg) = found_opt {
+                    Some(pg)
+                } else {
+                    s.status_label.set_text("No matches found in PDF.");
+                    None
+                }
+            };
+            if let Some(pg) = jump_to {
+                load_chapter(&st_ui, pg, false, "");
+            }
+            glib::ControlFlow::Break
+        });
+        return;
+    }
+
     let target_chap = {
         let mut s = state.borrow_mut();
         let term = s.find_entry.text().trim().to_string();
@@ -2717,9 +4071,17 @@ fn find_next_chapter_in_book(state: &Rc<RefCell<AppState>>) {
         let mut found = None;
         for step in 0..tot {
             let idx = (start + step) % tot;
-            if chapter_plain_text(&s.chapters[idx]).to_ascii_lowercase().contains(&q) { found = Some(idx); break; }
+            let matched = match &s.chapters[idx].content {
+                ChapterContent::HtmlFile { path, plain_text } if plain_text.is_empty() => {
+                    fs::read_to_string(path).unwrap_or_default().to_ascii_lowercase().contains(&q)
+                }
+                _ => chapter_plain_text(&s.chapters[idx]).to_ascii_lowercase().contains(&q),
+            };
+            if matched { found = Some(idx); break; }
         }
-        if found.is_none() { s.status_label.set_text("No matches found in book."); }
+        if found.is_none() {
+            s.status_label.set_text("No matches found in book.");
+        }
         found
     };
     if let Some(ch) = target_chap { load_chapter(state, ch, false, ""); }
@@ -2735,10 +4097,20 @@ fn toggle_autoscroll(state: &Rc<RefCell<AppState>>, active: bool) {
     if !active { stop_autoscroll(state); return; }
     stop_autoscroll(state);
     let st = Rc::clone(state);
-    let id = glib::timeout_add_local(std::time::Duration::from_millis(65), move || {
+    let id = glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
         let s = st.borrow();
-        let js = format!("if(window.moonScrollStep) window.moonScrollStep({});", s.store.settings.auto_scroll_speed.max(1));
-        s.webview.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+        let spd = s.store.settings.auto_scroll_speed.max(1) as f64;
+        match s.active_engine {
+            ActiveEngine::NativePdf => s.native_pdf.scroll_step(spd * 1.4),
+            ActiveEngine::NativeReflow => s.native_reflow.scroll_step(spd * 1.4),
+            ActiveEngine::WebKit => {
+                if let Some(ref wv) = s.webview {
+                    let js = format!("if(window.moonScrollStep) window.moonScrollStep({});", s.store.settings.auto_scroll_speed.max(1));
+                    wv.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+                }
+            }
+            _ => {}
+        }
         glib::ControlFlow::Continue
     });
     state.borrow_mut().auto_scroll_source = Some(id);
@@ -2786,7 +4158,16 @@ fn toggle_tts(state: &Rc<RefCell<AppState>>) {
 
     let (sentences, start_idx, start_offset_hint, rate, pitch, sleep_mins, tts_state_arc, tts_child_arc) = {
         let mut s = state.borrow_mut();
-        let raw = s.chapters.get(s.current_chapter).map(|c| chapter_plain_text(c)).unwrap_or("");
+        let native_pdf_txt = if s.active_engine == ActiveEngine::NativePdf {
+            s.native_pdf.extract_current_page_text()
+        } else {
+            String::new()
+        };
+        let raw = if !native_pdf_txt.is_empty() {
+            native_pdf_txt.as_str()
+        } else {
+            s.chapters.get(s.current_chapter).map(|c| chapter_plain_text(c)).unwrap_or("")
+        };
         let sents = split_sentences_with_regex(raw, &s.store.tts_regex_rules);
         if sents.is_empty() { return; }
         if let Some(src) = s.tts_poll_source.take() { src.remove(); }
@@ -2814,8 +4195,8 @@ fn toggle_tts(state: &Rc<RefCell<AppState>>) {
             ts.active = true; ts.paused = false; ts.stop_requested = false;
             ts.current_sentence = None; ts.sleep_deadline = deadline; ts.finished = false;
         }
-        s.tts_btn.set_label("Stop TTS");
-        s.tts_pause_btn.set_label("Pause TTS");
+        s.tts_btn.set_label("■ TTS");
+        s.tts_pause_btn.set_label("⏸");
         (sents, start_i, saved_off, s.store.settings.tts_rate, s.store.settings.tts_pitch, s.store.settings.tts_sleep_mins, Arc::clone(&s.tts_state), Arc::clone(&s.tts_child))
     };
     let _ = sleep_mins;
@@ -2881,18 +4262,30 @@ fn toggle_tts(state: &Rc<RefCell<AppState>>) {
             (ts.current_sentence.take(), ts.finished)
         };
         if let Some(sent) = sent_opt {
-            if let Ok(json_s) = serde_json::to_string(&sent) {
-                let js = format!("if(window.moonFocusSentence) window.moonFocusSentence({}, {});", json_s, start_offset_hint);
-                st_ui.borrow().webview.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+            let s = st_ui.borrow();
+            match s.active_engine {
+                ActiveEngine::NativeReflow => s.native_reflow.set_tts_sentence(&sent),
+                ActiveEngine::WebKit => {
+                    if let Some(ref wv) = s.webview {
+                        if let Ok(json_s) = serde_json::to_string(&sent) {
+                            let js = format!("if(window.moonFocusSentence) window.moonFocusSentence({}, {});", json_s, start_offset_hint);
+                            wv.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         if finished {
             {
                 let mut s = st_ui.borrow_mut();
                 s.tts_poll_source = None;
-                s.tts_btn.set_label("Read Aloud");
-                s.tts_pause_btn.set_label("Pause TTS");
-                s.webview.run_javascript("if(window.moonFocusSentence) window.moonFocusSentence('');", None::<&gio::Cancellable>, |_| {});
+                s.tts_btn.set_label("♪ TTS");
+                s.tts_pause_btn.set_label("⏸");
+                s.native_reflow.set_tts_sentence("");
+                if let Some(ref wv) = s.webview {
+                    wv.run_javascript("if(window.moonFocusSentence) window.moonFocusSentence('');", None::<&gio::Cancellable>, |_| {});
+                }
             }
             return glib::ControlFlow::Break;
         }
@@ -2906,12 +4299,12 @@ fn toggle_pause_tts(state: &Rc<RefCell<AppState>>) {
     let mut ts = s.tts_state.lock().unwrap();
     if !ts.active { return; }
     ts.paused = !ts.paused;
-    let lbl = if ts.paused { "Resume TTS" } else { "Pause TTS" };
+    let lbl = if ts.paused { "▶" } else { "⏸" };
     s.tts_pause_btn.set_label(lbl);
 }
 
 fn stop_tts(state: &Rc<RefCell<AppState>>) {
-    let (poll_opt, tts_state_arc, tts_child_arc, tts_btn, tts_pause_btn, wv) = {
+    let (poll_opt, tts_state_arc, tts_child_arc, tts_btn, tts_pause_btn, wv_opt, reflow) = {
         let mut s = state.borrow_mut();
         (
             s.tts_poll_source.take(),
@@ -2920,6 +4313,7 @@ fn stop_tts(state: &Rc<RefCell<AppState>>) {
             s.tts_btn.clone(),
             s.tts_pause_btn.clone(),
             s.webview.clone(),
+            s.native_reflow.clone(),
         )
     };
     if let Some(src) = poll_opt { src.remove(); }
@@ -2929,9 +4323,12 @@ fn stop_tts(state: &Rc<RefCell<AppState>>) {
     }
     if let Some(mut c) = tts_child_arc.lock().unwrap().take() { let _ = c.kill(); }
     let _ = Command::new("spd-say").arg("-C").spawn();
-    tts_btn.set_label("Read Aloud");
-    tts_pause_btn.set_label("Pause TTS");
-    wv.run_javascript("if(window.moonFocusSentence) window.moonFocusSentence('');", None::<&gio::Cancellable>, |_| {});
+    tts_btn.set_label("♪ TTS");
+    tts_pause_btn.set_label("⏸");
+    reflow.set_tts_sentence("");
+    if let Some(wv) = wv_opt {
+        wv.run_javascript("if(window.moonFocusSentence) window.moonFocusSentence('');", None::<&gio::Cancellable>, |_| {});
+    }
 }
 
 fn show_stats_dialog(state: &Rc<RefCell<AppState>>) {
@@ -2960,6 +4357,16 @@ fn handle_key_press(state: &Rc<RefCell<AppState>>, ev: &gdk::EventKey) -> glib::
         return glib::Propagation::Stop;
     }
     if ctrl && (kv == key::d || kv == key::D) { add_bookmark(state); return glib::Propagation::Stop; }
+    if ctrl && (kv == key::plus || kv == key::equal || kv == key::KP_Add) {
+        let eng = { let mut s = state.borrow_mut(); s.image_zoom = (s.image_zoom + 0.16).clamp(0.45, 4.0); s.active_engine };
+        if eng == ActiveEngine::NativePdf { state.borrow().native_pdf.adjust_zoom(0.16); return glib::Propagation::Stop; }
+        if eng == ActiveEngine::NativeImage { apply_live_settings(state); return glib::Propagation::Stop; }
+    }
+    if ctrl && (kv == key::minus || kv == key::KP_Subtract) {
+        let eng = { let mut s = state.borrow_mut(); s.image_zoom = (s.image_zoom - 0.16).clamp(0.45, 4.0); s.active_engine };
+        if eng == ActiveEngine::NativePdf { state.borrow().native_pdf.adjust_zoom(-0.16); return glib::Propagation::Stop; }
+        if eng == ActiveEngine::NativeImage { apply_live_settings(state); return glib::Propagation::Stop; }
+    }
     let in_reader_not_finding = { let s = state.borrow(); s.root_stack.visible_child_name().as_deref() == Some("reader") && !s.find_entry.has_focus() };
     if in_reader_not_finding {
         if kv == key::Right || kv == key::Page_Down || kv == key::space { step_page(state, 1); return glib::Propagation::Stop; }

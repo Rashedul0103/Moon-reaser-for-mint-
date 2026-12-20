@@ -161,6 +161,7 @@ pub fn write_reader_document(
             zoom,
             active_pdf_tool,
         ),
+        ChapterContent::LazyImage(lazy_img) => render_image_page_html(&lazy_img.image_path, &bg_hex, zoom),
         ChapterContent::ImagePath(img_path) => render_image_page_html(img_path, &bg_hex, zoom),
         ChapterContent::PdfPage(page_data) => render_rich_html_doc(
             &page_data.reflow_html,
@@ -229,7 +230,7 @@ fn render_image_page_html(img_path: &Path, bg_hex: &str, zoom: f64) -> String {
         "<!DOCTYPE html><html><head><meta charset='utf-8'><style>
         body {{ margin:0; padding:16px; background:{bg}; display:flex; justify-content:center; align-items:flex-start; }}
         img {{ width:{w}%; height:auto; box-shadow: 0 6px 24px rgba(0,0,0,0.35); user-select:none; }}
-        </style></head><body><img src='{p}' /></body></html>",
+        </style></head><body><img decoding='async' src='{p}' /></body></html>",
         bg = bg_hex, w = w_pct, p = path_to_file_url(img_path)
     )
 }
@@ -291,7 +292,7 @@ fn render_pdf_page_html(
         #draw-canvas {{ position:absolute; inset:0; width:100%; height:100%; z-index:5; pointer-events:{pe}; cursor:{cur}; }}
         </style></head><body>
         <div id='pdf-clip'><div id='pdf-stage'>
-          <img id='pdf-img' src='{img}' />
+          <img id='pdf-img' decoding='async' src='{img}' />
           <div id='hl-layer'></div>
           <div id='text-layer'></div>
           <div id='link-layer'></div>
@@ -320,21 +321,26 @@ fn render_pdf_page_html(
           var hl = document.getElementById('hl-layer');
           var ll = document.getElementById('link-layer');
           tl.innerHTML = ''; hl.innerHTML = ''; ll.innerHTML = '';
+          var tlFrag = document.createDocumentFragment();
+          var hlFrag = document.createDocumentFragment();
+          var llFrag = document.createDocumentFragment();
           var q = (SEARCH || '').toLowerCase();
-          for (var i = 0; i < SPANS.length; i++) {{
+          var spanLimit = Math.min(SPANS.length, 3000);
+          for (var i = 0; i < spanLimit; i++) {{
             var sp = SPANS[i];
+            if (!sp.text || !sp.text.trim()) continue;
             var el = document.createElement('span');
             el.className = 'pdf-span';
             el.textContent = sp.text + ' ';
             el.style.left = (sp.x0 * 100) + '%'; el.style.top = (sp.y0 * 100) + '%';
             el.style.width = ((sp.x1 - sp.x0) * 100) + '%'; el.style.height = ((sp.y1 - sp.y0) * 100) + '%';
             el.style.fontSize = Math.max(8, (sp.y1 - sp.y0) * 1050) + 'px';
-            tl.appendChild(el);
+            tlFrag.appendChild(el);
             if (q && sp.text.toLowerCase().indexOf(q) !== -1) {{
               var sb = document.createElement('div'); sb.className = 'pdf-search';
               sb.style.left = (sp.x0 * 100) + '%'; sb.style.top = (sp.y0 * 100) + '%';
               sb.style.width = ((sp.x1 - sp.x0) * 100) + '%'; sb.style.height = ((sp.y1 - sp.y0) * 100) + '%';
-              hl.appendChild(sb);
+              hlFrag.appendChild(sb);
             }}
           }}
           for (var l = 0; l < LINKS.length; l++) {{
@@ -349,7 +355,7 @@ fn render_pdf_page_html(
                 if (lk.uri) sendMsg({{ cmd: 'open_uri', uri: lk.uri }});
                 else if (lk.target_page !== null && lk.target_page !== undefined) sendMsg({{ cmd: 'goto_page_idx', idx: lk.target_page }});
               }});
-              ll.appendChild(a);
+              llFrag.appendChild(a);
             }})(LINKS[l]);
           }}
           for (var j = 0; j < HLS.length; j++) {{
@@ -360,7 +366,7 @@ fn render_pdf_page_html(
             box.style.background = cmap[h.color] || cmap.yellow;
             box.style.left = (r[0] * 100) + '%'; box.style.top = (r[1] * 100) + '%';
             box.style.width = ((r[2] - r[0]) * 100) + '%'; box.style.height = ((r[3] - r[1]) * 100) + '%';
-            hl.appendChild(box);
+            hlFrag.appendChild(box);
           }}
           for (var k = 0; k < SHAPES.length; k++) {{
             (function(sh) {{
@@ -373,9 +379,12 @@ fn render_pdf_page_html(
                 document.getElementById('pdf-note-body').textContent = sh.label;
                 document.getElementById('pdf-note-pop').style.display = 'block';
               }});
-              ll.appendChild(nb);
+              llFrag.appendChild(nb);
             }})(SHAPES[k]);
           }}
+          tl.appendChild(tlFrag);
+          hl.appendChild(hlFrag);
+          ll.appendChild(llFrag);
           drawOverlay();
         }}
 
@@ -516,6 +525,12 @@ fn render_pdf_page_html(
           }}
         }});
 
+        document.addEventListener('wheel', function(e) {{
+          if (e.ctrlKey) {{
+            e.preventDefault();
+            sendMsg({{ cmd: 'zoom_delta', delta: e.deltaY < 0 ? 1 : -1 }});
+          }}
+        }}, {{ passive: false }});
         document.getElementById('pdf-note-close').addEventListener('click', function() {{
           document.getElementById('pdf-note-pop').style.display = 'none';
         }});
@@ -529,6 +544,281 @@ fn render_pdf_page_html(
         hls = hls_json, strokes = ink_json, shapes = shapes_json, search = search_json,
         pidx = page.page_num.saturating_sub(1), tool_json = json!(active_pdf_tool)
     )
+}
+
+pub fn pdf_slot_payload_js(
+    page: &crate::formats::PdfPageData,
+    settings: &ReaderSettings,
+    highlights: &[Highlight],
+) -> String {
+    let idx = page.page_num.saturating_sub(1);
+    let img_url = path_to_file_url(&page.image_path);
+    let spans_json = serde_json::to_string(&page.spans).unwrap_or_else(|_| "[]".to_string());
+    let links_json = serde_json::to_string(&page.links).unwrap_or_else(|_| "[]".to_string());
+    let page_hls: Vec<&Highlight> = highlights.iter().filter(|h| h.chapter == idx).collect();
+    let hls_json = serde_json::to_string(&page_hls).unwrap_or_else(|_| "[]".to_string());
+    let (cx0, cy0, cx1, cy1) = page.crop_box;
+    let crop_style = if settings.pdf_auto_crop && (cx1 - cx0) > 0.2 && (cy1 - cy0) > 0.2 {
+        let sx = 1.0 / (cx1 - cx0);
+        let sy = 1.0 / (cy1 - cy0);
+        let scale = sx.min(sy).min(2.2);
+        format!("transform-origin: top left; transform: scale({s:.3}) translate({tx:.2}%, {ty:.2}%);", s = scale, tx = -cx0 * 100.0, ty = -cy0 * 100.0)
+    } else { String::new() };
+    format!(
+        "if(window.moonFillPdfSlot) window.moonFillPdfSlot({}, {}, {}, {}, {}, {});",
+        idx,
+        json!(img_url),
+        spans_json,
+        links_json,
+        hls_json,
+        json!(crop_style),
+    )
+}
+
+pub fn write_pdf_scroll_shell(
+    total_pages: usize,
+    initial_page_idx: usize,
+    settings: &ReaderSettings,
+    zoom: f64,
+    search_term: &str,
+) -> PathBuf {
+    let out_dir = cache_dir();
+    let _ = fs::create_dir_all(&out_dir);
+    let out_path = out_dir.join("active_pdf_scroll.html");
+
+    let (raw_bg, raw_fg) = resolve_theme_rgb(settings);
+    let bg_hex = apply_eye_care_hex(raw_bg, settings.brightness, settings.blue_light_filter);
+    let fg_hex = apply_eye_care_hex(raw_fg, settings.brightness, settings.blue_light_filter);
+    let width_px = (820.0 * zoom).clamp(360.0, 2400.0);
+    let est_h = (width_px * 1.294).round();
+    let dark_invert = if fg_hex.to_ascii_lowercase().starts_with("#e")
+        || fg_hex.to_ascii_lowercase().starts_with("#b")
+        || fg_hex.to_ascii_lowercase().starts_with("#f")
+    { "filter: invert(0.92) hue-rotate(180deg);" } else { "" };
+    let search_json = serde_json::to_string(search_term).unwrap_or_else(|_| "\\"\\"".to_string());
+
+    let mut slots_html = String::with_capacity(total_pages * 64);
+    for i in 0..total_pages {
+        slots_html.push_str(&format!(
+            "<div class='pdf-slot' id='ps-{i}' data-idx='{i}'><div class='pdf-ph'>Page {p}</div></div>",
+            i = i,
+            p = i + 1
+        ));
+    }
+
+    let html = format!(
+        "<!DOCTYPE html><html><head><meta charset='utf-8'><style>
+        * {{ box-sizing: border-box; }}
+        body {{ margin:0; padding:18px 12px 48px 12px; background:{bg}; color:{fg}; display:flex; flex-direction:column; align-items:center; gap:16px; }}
+        .pdf-slot {{ width:{w:.0}px; min-height:{h:.0}px; background:#fff; border-radius:3px; box-shadow:0 6px 24px rgba(0,0,0,0.28); overflow:hidden; position:relative; }}
+        .pdf-ph {{ display:flex; align-items:center; justify-content:center; height:{h:.0}px; color:#64748b; font-family:sans-serif; font-size:14px; background:#f8fafc; }}
+        .pdf-stage {{ position:relative; width:100%; {inv} }}
+        .pdf-img {{ display:block; width:100%; height:auto; user-select:none; pointer-events:none; }}
+        .text-layer {{ position:absolute; inset:0; z-index:2; user-select:text; }}
+        .link-layer {{ position:absolute; inset:0; z-index:3; pointer-events:none; }}
+        .hl-layer {{ position:absolute; inset:0; z-index:1; pointer-events:none; }}
+        .pdf-span {{ position:absolute; color:transparent; cursor:text; white-space:pre; line-height:1; font-family:sans-serif; }}
+        .pdf-span::selection {{ background: rgba(56, 189, 248, 0.35); }}
+        .pdf-link {{ position:absolute; pointer-events:auto; cursor:pointer; background:rgba(59,130,246,0.08); border-bottom:1px dashed rgba(37,99,235,0.45); }}
+        .pdf-hl {{ position:absolute; z-index:1; pointer-events:none; mix-blend-mode:multiply; }}
+        .pdf-search {{ position:absolute; z-index:1; pointer-events:none; background:rgba(250, 204, 21, 0.55); border:1px solid #eab308; }}
+        </style></head><body>{slots}
+        <script>
+        var TOTAL = {total};
+        var SEARCH = {search};
+        var INIT_IDX = {init_idx};
+        var loadedSlots = {{}};
+        var pendingSlots = {{}};
+        var curVisibleIdx = INIT_IDX;
+        var scrollTimer = null;
+        var metricTimer = null;
+        var lastReportedIdx = -1;
+
+        function sendMsg(obj) {{ document.title = 'MOON:' + JSON.stringify(obj); }}
+
+        function requestSlot(idx) {{
+          if (idx < 0 || idx >= TOTAL || loadedSlots[idx] || pendingSlots[idx]) return;
+          pendingSlots[idx] = true;
+          sendMsg({{ cmd: 'pdf_slot_need', idx: idx }});
+        }}
+
+        function unloadDistantSlots(center) {{
+          for (var key in loadedSlots) {{
+            var k = parseInt(key, 10);
+            if (Math.abs(k - center) > 3) {{
+              var el = document.getElementById('ps-' + k);
+              if (el) {{
+                var hh = el.offsetHeight;
+                if (hh > 100) el.style.height = hh + 'px';
+                el.innerHTML = '';
+                var ph = document.createElement('div');
+                ph.className = 'pdf-ph';
+                ph.textContent = 'Page ' + (k + 1);
+                el.appendChild(ph);
+              }}
+              delete loadedSlots[key];
+            }}
+          }}
+        }}
+
+        function findVisibleCenterIdx() {{
+          var midY = window.innerHeight * 0.45;
+          var best = curVisibleIdx;
+          var bestDist = 1e12;
+          var slots = document.getElementsByClassName('pdf-slot');
+          for (var i = 0; i < slots.length; i++) {{
+            var r = slots[i].getBoundingClientRect();
+            if (r.bottom < -200 || r.top > window.innerHeight + 200) continue;
+            var d = Math.abs((r.top + r.bottom) * 0.5 - midY);
+            if (d < bestDist) {{ bestDist = d; best = i; }}
+          }}
+          return best;
+        }}
+
+        function syncVisibleSlots() {{
+          var center = findVisibleCenterIdx();
+          curVisibleIdx = center;
+          requestSlot(center);
+          requestSlot(center + 1);
+          requestSlot(center - 1);
+          unloadDistantSlots(center);
+          if (center !== lastReportedIdx) {{
+            if (metricTimer) clearTimeout(metricTimer);
+            metricTimer = setTimeout(function() {{
+              lastReportedIdx = curVisibleIdx;
+              sendMsg({{ cmd: 'pdf_scroll_metrics', page_idx: curVisibleIdx, total: TOTAL }});
+            }}, 180);
+          }}
+        }}
+
+        window.moonFillPdfSlot = function(idx, imgUrl, spans, links, hls, cropStyle) {{
+          delete pendingSlots[idx];
+          if (Math.abs(idx - curVisibleIdx) > 5) return;
+          var slot = document.getElementById('ps-' + idx);
+          if (!slot) return;
+          loadedSlots[idx] = true;
+          var stage = document.createElement('div');
+          stage.className = 'pdf-stage';
+          if (cropStyle) stage.setAttribute('style', cropStyle);
+          var img = document.createElement('img');
+          img.className = 'pdf-img';
+          img.decoding = 'async';
+          img.loading = 'lazy';
+          img.src = imgUrl;
+          img.onload = function() {{
+            slot.style.height = '';
+            slot.style.minHeight = '0';
+          }};
+          var hl = document.createElement('div'); hl.className = 'hl-layer';
+          var tl = document.createElement('div'); tl.className = 'text-layer';
+          var ll = document.createElement('div'); ll.className = 'link-layer';
+          var tlFrag = document.createDocumentFragment();
+          var hlFrag = document.createDocumentFragment();
+          var llFrag = document.createDocumentFragment();
+          var q = (SEARCH || '').toLowerCase();
+          var limit = Math.min(spans.length, 3000);
+          for (var i = 0; i < limit; i++) {{
+            var sp = spans[i];
+            if (!sp.text || !sp.text.trim()) continue;
+            var el = document.createElement('span');
+            el.className = 'pdf-span';
+            el.textContent = sp.text + ' ';
+            el.style.left = (sp.x0 * 100) + '%'; el.style.top = (sp.y0 * 100) + '%';
+            el.style.width = ((sp.x1 - sp.x0) * 100) + '%'; el.style.height = ((sp.y1 - sp.y0) * 100) + '%';
+            el.style.fontSize = Math.max(8, (sp.y1 - sp.y0) * 1050) + 'px';
+            tlFrag.appendChild(el);
+            if (q && sp.text.toLowerCase().indexOf(q) !== -1) {{
+              var sb = document.createElement('div'); sb.className = 'pdf-search';
+              sb.style.left = (sp.x0 * 100) + '%'; sb.style.top = (sp.y0 * 100) + '%';
+              sb.style.width = ((sp.x1 - sp.x0) * 100) + '%'; sb.style.height = ((sp.y1 - sp.y0) * 100) + '%';
+              hlFrag.appendChild(sb);
+            }}
+          }}
+          for (var l = 0; l < links.length; l++) {{
+            (function(lk) {{
+              var a = document.createElement('div'); a.className = 'pdf-link';
+              a.style.left = (lk.x0 * 100) + '%'; a.style.top = (lk.y0 * 100) + '%';
+              a.style.width = Math.max(1.5, (lk.x1 - lk.x0) * 100) + '%';
+              a.style.height = Math.max(1.5, (lk.y1 - lk.y0) * 100) + '%';
+              a.title = lk.uri || '';
+              a.addEventListener('click', function(ev) {{
+                ev.stopPropagation();
+                if (lk.uri) sendMsg({{ cmd: 'open_uri', uri: lk.uri }});
+              }});
+              llFrag.appendChild(a);
+            }})(links[l]);
+          }}
+          var cmap = {{ yellow:'rgba(253,224,71,0.52)', green:'rgba(134,239,172,0.52)', blue:'rgba(147,197,253,0.52)', pink:'rgba(249,168,212,0.52)', purple:'rgba(216,180,254,0.52)' }};
+          for (var j = 0; j < hls.length; j++) {{
+            var h = hls[j]; if (!h.pdf_rect) continue;
+            var r = h.pdf_rect;
+            var bx = document.createElement('div'); bx.className = 'pdf-hl';
+            bx.style.background = cmap[h.color] || cmap.yellow;
+            bx.style.left = (r[0] * 100) + '%'; bx.style.top = (r[1] * 100) + '%';
+            bx.style.width = ((r[2] - r[0]) * 100) + '%'; bx.style.height = ((r[3] - r[1]) * 100) + '%';
+            hlFrag.appendChild(bx);
+          }}
+          tl.appendChild(tlFrag); hl.appendChild(hlFrag); ll.appendChild(llFrag);
+          stage.appendChild(img); stage.appendChild(hl); stage.appendChild(tl); stage.appendChild(ll);
+          slot.innerHTML = '';
+          slot.appendChild(stage);
+        }};
+
+        window.moonScrollToPdfPage = function(idx) {{
+          var slot = document.getElementById('ps-' + idx);
+          if (!slot) return;
+          curVisibleIdx = idx;
+          slot.scrollIntoView({{ behavior: 'auto', block: 'start' }});
+          syncVisibleSlots();
+        }};
+
+        window.moonTurnPage = function(delta) {{
+          window.scrollBy(0, delta * Math.round(window.innerHeight * 0.88));
+        }};
+
+        window.addEventListener('scroll', function() {{
+          if (scrollTimer) clearTimeout(scrollTimer);
+          scrollTimer = setTimeout(syncVisibleSlots, 70);
+        }}, {{ passive: true }});
+
+        document.addEventListener('wheel', function(e) {{
+          if (e.ctrlKey) {{
+            e.preventDefault();
+            sendMsg({{ cmd: 'zoom_delta', delta: e.deltaY < 0 ? 1 : -1 }});
+          }}
+        }}, {{ passive: false }});
+
+        document.addEventListener('mouseup', function(e) {{
+          var sel = window.getSelection();
+          var txt = sel ? sel.toString().trim() : '';
+          if (txt.length > 0) {{
+            var rng = sel.getRangeAt(0);
+            var stEl = rng.startContainer.parentElement && rng.startContainer.parentElement.closest('.pdf-stage');
+            var rectArr = null;
+            if (stEl) {{
+              var stR = stEl.getBoundingClientRect();
+              var r = rng.getBoundingClientRect();
+              rectArr = [(r.left-stR.left)/stR.width, (r.top-stR.top)/stR.height, (r.right-stR.left)/stR.width, (r.bottom-stR.top)/stR.height];
+            }}
+            sendMsg({{ cmd: 'selection', text: txt, start: 0, end: txt.length, pdf_rect: rectArr }});
+          }} else {{
+            var ratio = e.clientX / Math.max(1, window.innerWidth);
+            if (ratio >= 0.3 && ratio <= 0.7) sendMsg({{ cmd: 'tap_center' }});
+          }}
+        }});
+
+        window.addEventListener('load', function() {{
+          var target = document.getElementById('ps-' + INIT_IDX);
+          if (target) target.scrollIntoView({{ behavior: 'auto', block: 'start' }});
+          setTimeout(syncVisibleSlots, 40);
+        }});
+        </script></body></html>",
+        bg = bg_hex, fg = fg_hex, w = width_px, h = est_h, inv = dark_invert,
+        slots = slots_html, total = total_pages, search = search_json, init_idx = initial_page_idx
+    );
+
+    let _ = fs::write(&out_path, html);
+    out_path
 }
 
 fn render_rich_html_doc(
@@ -915,6 +1205,19 @@ fn render_rich_html_doc(
               else sendMsg({{ cmd: 'tap_center' }});
             }}
           }});
+
+          var wheelLock = 0;
+          document.addEventListener('wheel', function(e) {{
+            if (!PAGINATED) return;
+            var now = Date.now();
+            if (now - wheelLock < 180) return;
+            if (Math.abs(e.deltaY) > 12 || Math.abs(e.deltaX) > 12) {{
+              e.preventDefault();
+              wheelLock = now;
+              var d = (e.deltaY !== 0 ? e.deltaY : e.deltaX) > 0 ? 1 : -1;
+              window.moonTurnPage(d);
+            }}
+          }}, {{ passive: false }});
 
           window.addEventListener('load', function() {{
             for (var i = 0; i < SAVED_HLS.length; i++) {{

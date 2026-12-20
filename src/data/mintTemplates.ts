@@ -9,6 +9,15 @@ import {
   RUST_SYNC_RS,
   RUST_TOOLS_RS,
 } from './moonReaderRustSource';
+import {
+  RUST_BUILD_RS,
+  RUST_NATIVE_PDF_RS,
+  RUST_POPPLER_SHIM_C,
+} from './rustPopplerModule';
+import {
+  RUST_NATIVE_IMAGE_RS,
+  RUST_NATIVE_REFLOW_RS,
+} from './rustNativeViewsModule';
 
 export interface MintTemplateInfo {
   id: string;
@@ -58,7 +67,7 @@ export const MINT_TEMPLATES: MintTemplateInfo[] = [
         priority: 'optional',
         maintainerName: 'Linux Mint Developer',
         maintainerEmail: 'dev@example.org',
-        depends: 'libgtk-3-0, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37, librsvg2-common, mupdf-tools, qpdf, sqlite3, libsecret-tools, unzip, poppler-utils, djvulibre-bin, p7zip-full, speech-dispatcher, curl, rclone',
+        depends: 'libgtk-3-0, libpoppler-glib8t64 | libpoppler-glib8, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37, librsvg2-common, mupdf-tools, qpdf, sqlite3, libsecret-tools, unzip, poppler-utils, djvulibre-bin, p7zip-full, speech-dispatcher, curl, rclone',
         homepage: '',
         shortDescription: 'Native Rust Moon+ Reader Pro v4 suite with MuPDF, DOCX, WebDAV PROPFIND & Android sync',
         longDescription:
@@ -130,6 +139,36 @@ export const MINT_TEMPLATES: MintTemplateInfo[] = [
           path: 'usr/src/mint-moon-reader-rs/src/tools.rs',
           executable: false,
           content: RUST_TOOLS_RS,
+        },
+        {
+          id: 'rust-build-rs',
+          path: 'usr/src/mint-moon-reader-rs/build.rs',
+          executable: false,
+          content: RUST_BUILD_RS,
+        },
+        {
+          id: 'rust-poppler-shim',
+          path: 'usr/src/mint-moon-reader-rs/src/poppler_shim.c',
+          executable: false,
+          content: RUST_POPPLER_SHIM_C,
+        },
+        {
+          id: 'rust-native-pdf',
+          path: 'usr/src/mint-moon-reader-rs/src/native_pdf.rs',
+          executable: false,
+          content: RUST_NATIVE_PDF_RS,
+        },
+        {
+          id: 'rust-native-reflow',
+          path: 'usr/src/mint-moon-reader-rs/src/native_reflow.rs',
+          executable: false,
+          content: RUST_NATIVE_REFLOW_RS,
+        },
+        {
+          id: 'rust-native-image',
+          path: 'usr/src/mint-moon-reader-rs/src/native_image.rs',
+          executable: false,
+          content: RUST_NATIVE_IMAGE_RS,
         },
       ],
       scripts: {

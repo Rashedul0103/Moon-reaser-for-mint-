@@ -3,9 +3,9 @@ use quick_xml::Reader;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use zip::ZipArchive;
 
 use crate::library::{
@@ -36,11 +36,32 @@ pub struct PdfLink {
 pub struct PdfPageData {
     pub page_num: usize,
     pub image_path: PathBuf,
+    pub pdf_path: PathBuf,
+    pub cache_dir: PathBuf,
+    pub loaded: bool,
+    pub reflow_loaded: bool,
+    pub use_mutool: bool,
     pub crop_box: (f64, f64, f64, f64),
     pub spans: Vec<PdfSpan>,
     pub links: Vec<PdfLink>,
     pub plain_text: String,
     pub reflow_html: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum LazyImageKind {
+    Djvu,
+    Cbz,
+}
+
+#[derive(Debug, Clone)]
+pub struct LazyImageData {
+    pub page_num: usize,
+    pub image_path: PathBuf,
+    pub source_path: PathBuf,
+    pub entry_name: String,
+    pub kind: LazyImageKind,
+    pub loaded: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +76,8 @@ pub enum ChapterContent {
         plain_text: String,
     },
     PdfPage(PdfPageData),
+    LazyImage(LazyImageData),
+    #[allow(dead_code)]
     ImagePath(PathBuf),
 }
 
@@ -1010,15 +1033,19 @@ fn parse_mupdf_stext_pages(xml_path: &Path) -> Vec<((f64, f64, f64, f64), Vec<Pd
     let flush_word = |wt: &mut String, wb: &mut Option<(f64, f64, f64, f64)>, spans: &mut Vec<PdfSpan>, plain: &mut String, pw: f64, ph: f64| {
         if !wt.trim().is_empty() {
             if let Some((x0, y0, x1, y1)) = *wb {
-                spans.push(PdfSpan {
-                    x0: (x0 / pw).clamp(0.0, 1.0),
-                    y0: (y0 / ph).clamp(0.0, 1.0),
-                    x1: (x1 / pw).clamp(0.0, 1.0),
-                    y1: (y1 / ph).clamp(0.0, 1.0),
-                    text: wt.clone(),
-                });
-                plain.push_str(wt);
-                plain.push(' ');
+                if spans.len() < 3000 {
+                    spans.push(PdfSpan {
+                        x0: (x0 / pw).clamp(0.0, 1.0),
+                        y0: (y0 / ph).clamp(0.0, 1.0),
+                        x1: (x1 / pw).clamp(0.0, 1.0),
+                        y1: (y1 / ph).clamp(0.0, 1.0),
+                        text: wt.clone(),
+                    });
+                }
+                if plain.len() < 120_000 {
+                    plain.push_str(wt);
+                    plain.push(' ');
+                }
             }
         }
         wt.clear();
@@ -1100,7 +1127,7 @@ fn parse_pdf_outlines(pdf_path: &Path, pw_opt: Option<&str>, total_pages: usize)
     let mut cmd = Command::new("mutool");
     cmd.arg("show");
     if let Some(pw) = pw_opt { if !pw.is_empty() { cmd.arg("-p").arg(pw); } }
-    cmd.arg(pdf_path).arg("outline");
+    cmd.arg(pdf_path).arg("outline").stderr(Stdio::null());
     let Ok(out) = cmd.output() else { return Vec::new(); };
     if !out.status.success() { return Vec::new(); }
 
@@ -1126,6 +1153,7 @@ fn parse_pdf_outlines(pdf_path: &Path, pw_opt: Option<&str>, total_pages: usize)
     toc
 }
 
+#[allow(dead_code)]
 fn split_pdf_reflow_per_page(raw_html: &str, total_pages: usize) -> Vec<String> {
     let mut pages = vec![String::new(); total_pages];
     let is_zero_based = raw_html.contains("id=\\"page0");
@@ -1448,102 +1476,279 @@ pub fn export_pdf_with_annotations(
     Ok(format!("Saved annotated PDF to {}", out_pdf.display()))
 }
 
+fn parse_pages_count_from_info(text: &str) -> usize {
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Pages:") {
+            if let Some(tok) = rest.split_whitespace().next() {
+                if let Ok(n) = tok.parse::<usize>() {
+                    if n > 0 { return n; }
+                }
+            }
+        }
+    }
+    0
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SinglePageAnnots {
+    pub highlights: Vec<Highlight>,
+    pub inks: Vec<InkStroke>,
+    pub shapes: Vec<PdfShape>,
+}
+
+pub fn search_pdf_streaming(
+    pdf_path: &Path,
+    pw_opt: Option<&str>,
+    query: &str,
+    start_after_idx: usize,
+) -> Option<usize> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() { return None; }
+    let mut cmd = Command::new("pdftotext");
+    if let Some(pw) = pw_opt { if !pw.is_empty() { cmd.arg("-upw").arg(pw); } }
+    cmd.arg(pdf_path).arg("-").stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let mut reader = BufReader::new(stdout);
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut page_idx = 0usize;
+    let mut first_wrap: Option<usize> = None;
+    let mut found_after: Option<usize> = None;
+
+    loop {
+        buf.clear();
+        match reader.read_until(0x0c, &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                if text.contains(&q) {
+                    if page_idx > start_after_idx {
+                        found_after = Some(page_idx);
+                        break;
+                    } else if first_wrap.is_none() {
+                        first_wrap = Some(page_idx);
+                    }
+                }
+                page_idx += 1;
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    found_after.or(first_wrap)
+}
+
+pub fn ensure_pdf_page_loaded(page: &mut PdfPageData, pw_opt: Option<&str>, need_reflow: bool) -> SinglePageAnnots {
+    let mut annots = SinglePageAnnots::default();
+    if !page.loaded {
+        let _ = fs::create_dir_all(&page.cache_dir);
+        let page_arg = page.page_num.to_string();
+
+        if !page.image_path.exists() {
+            if page.use_mutool {
+                let mut c1 = Command::new("mutool");
+                c1.arg("draw").arg("-r").arg("108");
+                if let Some(pw) = pw_opt { if !pw.is_empty() { c1.arg("-p").arg(pw); } }
+                let _ = c1.arg("-o").arg(&page.image_path).arg(&page.pdf_path).arg(&page_arg)
+                    .stdout(Stdio::null()).stderr(Stdio::null()).status();
+            } else {
+                let prefix = page.cache_dir.join(format!("page_{:04}", page.page_num));
+                let _ = Command::new("pdftoppm")
+                    .arg("-png").arg("-r").arg("108")
+                    .arg("-f").arg(&page_arg).arg("-l").arg(&page_arg).arg("-singlefile")
+                    .arg(&page.pdf_path).arg(&prefix)
+                    .stdout(Stdio::null()).stderr(Stdio::null()).status();
+            }
+        }
+
+        let mut page_dims = (612.0f64, 792.0f64);
+        if page.use_mutool {
+            let stext_page = page.cache_dir.join(format!("stext_{:04}.xml", page.page_num));
+            if !stext_page.exists() {
+                let mut c2 = Command::new("mutool");
+                c2.arg("draw").arg("-F").arg("stext");
+                if let Some(pw) = pw_opt { if !pw.is_empty() { c2.arg("-p").arg(pw); } }
+                let _ = c2.arg("-o").arg(&stext_page).arg(&page.pdf_path).arg(&page_arg)
+                    .stdout(Stdio::null()).stderr(Stdio::null()).status();
+            }
+            if let Some((crop_box, spans, plain_text, dims)) = parse_mupdf_stext_pages(&stext_page).into_iter().next() {
+                page.crop_box = crop_box;
+                page.spans = spans;
+                page.plain_text = plain_text;
+                page_dims = dims;
+            }
+
+            // Lightweight single-page link & embedded annotation extraction (8 MB guard)
+            let tmp_pdf = page.cache_dir.join(format!("annot_p{:04}.pdf", page.page_num));
+            let mut c_ann = Command::new("mutool");
+            c_ann.arg("clean").arg("-d");
+            if let Some(pw) = pw_opt { if !pw.is_empty() { c_ann.arg("-p").arg(pw); } }
+            let ok = c_ann.arg(&page.pdf_path).arg(&tmp_pdf).arg(&page_arg)
+                .stdout(Stdio::null()).stderr(Stdio::null()).status()
+                .map(|s| s.success()).unwrap_or(false);
+            if ok {
+                let size_ok = fs::metadata(&tmp_pdf).map(|m| m.len() <= 8 * 1024 * 1024).unwrap_or(false);
+                if size_ok {
+                    let (mut plinks, mut phls, mut pinks, mut pshapes) = extract_existing_links_and_annots(&tmp_pdf, &[page_dims]);
+                    if let Some(l) = plinks.pop() { page.links = l; }
+                    let real_idx = page.page_num.saturating_sub(1);
+                    for h in &mut phls { h.chapter = real_idx; h.chapter_title = format!("Page {}", page.page_num); }
+                    for k in &mut pinks { k.page = real_idx; }
+                    for sh in &mut pshapes { sh.page = real_idx; }
+                    annots.highlights = phls;
+                    annots.inks = pinks;
+                    annots.shapes = pshapes;
+                }
+            }
+            let _ = fs::remove_file(&tmp_pdf);
+        } else if page.plain_text.is_empty() {
+            if let Ok(out) = Command::new("pdftotext")
+                .arg("-f").arg(&page_arg).arg("-l").arg(&page_arg)
+                .arg(&page.pdf_path).arg("-")
+                .stderr(Stdio::null()).output()
+            {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    page.plain_text = if txt.len() > 120_000 { txt[..floor_char_boundary(&txt, 120_000)].to_string() } else { txt };
+                }
+            }
+        }
+
+        page.loaded = true;
+    }
+
+    if need_reflow && !page.reflow_loaded {
+        let _ = fs::create_dir_all(&page.cache_dir);
+        let page_arg = page.page_num.to_string();
+        let mut html_out = String::new();
+        if page.use_mutool {
+            let reflow_page = page.cache_dir.join(format!("reflow_{:04}.html", page.page_num));
+            if !reflow_page.exists() {
+                let mut c3 = Command::new("mutool");
+                c3.arg("draw").arg("-F").arg("html");
+                if let Some(pw) = pw_opt { if !pw.is_empty() { c3.arg("-p").arg(pw); } }
+                let _ = c3.arg("-o").arg(&reflow_page).arg(&page.pdf_path).arg(&page_arg)
+                    .stdout(Stdio::null()).stderr(Stdio::null()).status();
+            }
+            html_out = fs::read_to_string(&reflow_page).unwrap_or_default();
+        }
+        if html_out.trim().is_empty() {
+            html_out = format!(
+                "<p>{}</p><img src='file://{}' style='max-width:100%'/>",
+                escape_html(&page.plain_text),
+                page.image_path.display()
+            );
+        }
+        page.reflow_html = html_out;
+        page.reflow_loaded = true;
+    }
+
+    annots
+}
+
 fn load_pdf(path: &Path, pw_opt: Option<&str>) -> Result<LoadedBook, String> {
-    // Detect password-protected PDF cleanly (#10)
-    let mut info_cmd = Command::new("mutool");
-    info_cmd.arg("info");
-    if let Some(pw) = pw_opt { if !pw.is_empty() { info_cmd.arg("-p").arg(pw); } }
-    if let Ok(out) = info_cmd.arg(path).output() {
-        let err = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-        if !out.status.success() && (err.contains("password") || err.contains("encrypted")) {
+    let mutool_ok = Command::new("which").arg("mutool").output().map(|o| o.status.success()).unwrap_or(false);
+    let mut total_pages = 0usize;
+
+    if mutool_ok {
+        let mut info_cmd = Command::new("mutool");
+        info_cmd.arg("info");
+        if let Some(pw) = pw_opt { if !pw.is_empty() { info_cmd.arg("-p").arg(pw); } }
+        let out = info_cmd.arg(path).output().map_err(|e| format!("mutool info failed: {}", e))?;
+        let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+        if !out.status.success() && (stderr.contains("password") || stderr.contains("encrypted")) {
             return Err("PASSWORD_REQUIRED".to_string());
         }
+        if out.status.success() {
+            total_pages = parse_pages_count_from_info(&String::from_utf8_lossy(&out.stdout));
+        }
+    }
+
+    if total_pages == 0 {
+        let mut pinfo = Command::new("pdfinfo");
+        if let Some(pw) = pw_opt { if !pw.is_empty() { pinfo.arg("-upw").arg(pw); } }
+        match pinfo.arg(path).output() {
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                if !out.status.success() && (stderr.contains("password") || stderr.contains("encrypted")) {
+                    return Err("PASSWORD_REQUIRED".to_string());
+                }
+                if out.status.success() {
+                    total_pages = parse_pages_count_from_info(&String::from_utf8_lossy(&out.stdout));
+                }
+            }
+            Err(_) if !mutool_ok => {
+                return Err("Install mupdf-tools or poppler-utils to open PDF files.".to_string());
+            }
+            Err(_) => {}
+        }
+    }
+
+    if total_pages == 0 {
+        return Err("Could not read PDF page count. The file may be corrupted or encrypted.".to_string());
     }
 
     let bid = book_id_for_path(path);
     let out_dir = cache_dir().join(&bid).join("mupdf");
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
 
-    let marker = out_dir.join(".mupdf_v4");
-    let stext_path = out_dir.join("stext.xml");
-    let reflow_path = out_dir.join("reflow.html");
-    let clean_path = out_dir.join("clean_inspect.pdf");
-
-    if !marker.exists() {
-        let mutool_ok = Command::new("which").arg("mutool").output().map(|o| o.status.success()).unwrap_or(false);
-        if mutool_ok {
-            let png_pat = out_dir.join("page_%04d.png");
-            let mut c1 = Command::new("mutool");
-            c1.arg("draw").arg("-r").arg("160");
-            if let Some(pw) = pw_opt { if !pw.is_empty() { c1.arg("-p").arg(pw); } }
-            let st_png = c1.arg("-o").arg(&png_pat).arg(path).status().map_err(|e| e.to_string())?;
-            if !st_png.success() { return Err("mutool failed to render PDF pages.".to_string()); }
-
-            let mut c2 = Command::new("mutool");
-            c2.arg("draw").arg("-F").arg("stext");
-            if let Some(pw) = pw_opt { if !pw.is_empty() { c2.arg("-p").arg(pw); } }
-            let _ = c2.arg("-o").arg(&stext_path).arg(path).status();
-
-            let mut c3 = Command::new("mutool");
-            c3.arg("draw").arg("-F").arg("html");
-            if let Some(pw) = pw_opt { if !pw.is_empty() { c3.arg("-p").arg(pw); } }
-            let _ = c3.arg("-o").arg(&reflow_path).arg(path).status();
-
-            let mut c4 = Command::new("mutool");
-            c4.arg("clean").arg("-d");
-            if let Some(pw) = pw_opt { if !pw.is_empty() { c4.arg("-p").arg(pw); } }
-            let _ = c4.arg(path).arg(&clean_path).status();
-        } else {
-            let prefix = out_dir.join("page");
-            let st_pop = Command::new("pdftoppm").arg("-png").arg("-r").arg("150").arg(path).arg(&prefix).status()
-                .map_err(|e| format!("Install mupdf-tools or poppler-utils: {}", e))?;
-            if !st_pop.success() { return Err("Failed to render PDF.".to_string()); }
-        }
-        let _ = fs::write(&marker, "1");
+    // Clean up legacy bloated whole-PDF cache files from older versions
+    for stale in ["stext.xml", "reflow.html", "clean_inspect.pdf", ".mupdf_v4"] {
+        let sp = out_dir.join(stale);
+        if sp.exists() { let _ = fs::remove_file(sp); }
     }
 
-    let mut pngs: Vec<PathBuf> = fs::read_dir(&out_dir).map_err(|e| e.to_string())?
-        .flatten().map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("png"))
-        .collect();
-    pngs.sort();
-
-    let mut parsed_stext = parse_mupdf_stext_pages(&stext_path);
-    let page_dims: Vec<(f64, f64)> = if !parsed_stext.is_empty() {
-        parsed_stext.iter().map(|p| p.3).collect()
-    } else {
-        vec![(612.0, 792.0); pngs.len()]
-    };
-    let (page_links, imp_hls, imp_inks, imp_shapes) = extract_existing_links_and_annots(&clean_path, &page_dims);
-    let raw_reflow = fs::read_to_string(&reflow_path).unwrap_or_default();
-    let per_page_reflow = split_pdf_reflow_per_page(&raw_reflow, pngs.len());
-
-    let mut chapters = Vec::new();
-    for (idx, png_path) in pngs.iter().enumerate() {
-        let (crop_box, spans, plain_text, _) = if idx < parsed_stext.len() {
-            std::mem::replace(&mut parsed_stext[idx], ((0.0, 0.0, 1.0, 1.0), Vec::new(), String::new(), (612.0, 792.0)))
+    // Generate only a tiny cover thumbnail for page 1 if missing
+    let _ = fs::create_dir_all(covers_dir());
+    let cover_png = covers_dir().join(format!("{}.png", bid));
+    if !cover_png.exists() {
+        if mutool_ok {
+            let mut cov_cmd = Command::new("mutool");
+            cov_cmd.arg("draw").arg("-r").arg("48");
+            if let Some(pw) = pw_opt { if !pw.is_empty() { cov_cmd.arg("-p").arg(pw); } }
+            let _ = cov_cmd.arg("-o").arg(&cover_png).arg(path).arg("1")
+                .stdout(Stdio::null()).stderr(Stdio::null()).status();
         } else {
-            ((0.0, 0.0, 1.0, 1.0), Vec::new(), String::new(), (612.0, 792.0))
-        };
-        let links = page_links.get(idx).cloned().unwrap_or_default();
-        let reflow_html = per_page_reflow.get(idx).cloned().filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("<p>{}</p><img src='file://{}' style='max-width:100%'/>", escape_html(&plain_text), png_path.display()));
+            let cov_prefix = covers_dir().join(&bid);
+            let _ = Command::new("pdftoppm")
+                .arg("-png").arg("-r").arg("48")
+                .arg("-f").arg("1").arg("-l").arg("1").arg("-singlefile")
+                .arg(path).arg(&cov_prefix)
+                .stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+    }
+
+    let pdf_path = path.to_path_buf();
+    let mut chapters = Vec::with_capacity(total_pages);
+    for idx in 0..total_pages {
+        let page_num = idx + 1;
+        let png_path = out_dir.join(format!("page_{:04}.png", page_num));
         chapters.push(BookChapter {
-            title: format!("Page {}", idx + 1),
-            href_name: format!("page_{}", idx + 1),
+            title: format!("Page {}", page_num),
+            href_name: format!("page_{}", page_num),
             content: ChapterContent::PdfPage(PdfPageData {
-                page_num: idx + 1,
-                image_path: png_path.clone(),
-                crop_box,
-                spans,
-                links,
-                plain_text,
-                reflow_html,
+                page_num,
+                image_path: png_path,
+                pdf_path: pdf_path.clone(),
+                cache_dir: out_dir.clone(),
+                loaded: false,
+                reflow_loaded: false,
+                use_mutool: mutool_ok,
+                crop_box: (0.0, 0.0, 1.0, 1.0),
+                spans: Vec::new(),
+                links: Vec::new(),
+                plain_text: String::new(),
+                reflow_html: String::new(),
             }),
         });
     }
 
-    let mut toc = parse_pdf_outlines(path, pw_opt, chapters.len());
+    let mut toc = if mutool_ok {
+        parse_pdf_outlines(path, pw_opt, total_pages)
+    } else {
+        Vec::new()
+    };
     if toc.is_empty() {
         toc = chapters.iter().enumerate().map(|(i, c)| TocEntry {
             title: c.title.clone(), level: 0, chapter_idx: i, anchor: String::new()
@@ -1554,13 +1759,13 @@ fn load_pdf(path: &Path, pw_opt: Option<&str>) -> Result<LoadedBook, String> {
         title: path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "PDF".to_string()),
         author: "MuPDF Document".to_string(),
         format: "PDF".to_string(),
-        cover_path: pngs.first().cloned(),
+        cover_path: if cover_png.exists() { Some(cover_png) } else { None },
         chapters,
         toc,
         footnotes: HashMap::new(),
-        imported_highlights: imp_hls,
-        imported_strokes: imp_inks,
-        imported_shapes: imp_shapes,
+        imported_highlights: Vec::new(),
+        imported_strokes: Vec::new(),
+        imported_shapes: Vec::new(),
     })
 }
 
@@ -1590,6 +1795,112 @@ fn decompress_palmdoc(data: &[u8]) -> Vec<u8> {
             }
         }
     }
+    out
+}
+
+pub fn ensure_lazy_image_loaded(img: &mut LazyImageData) {
+    if img.loaded && img.image_path.exists() { return; }
+    if let Some(parent) = img.image_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if !img.image_path.exists() {
+        match img.kind {
+            LazyImageKind::Djvu => {
+                let page_arg = format!("-page={}", img.page_num);
+                let _ = Command::new("ddjvu")
+                    .arg("-format=ppm")
+                    .arg("-size=1400x2000")
+                    .arg(&page_arg)
+                    .arg(&img.source_path)
+                    .arg(&img.image_path)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            LazyImageKind::Cbz => {
+                if let Ok(file) = File::open(&img.source_path) {
+                    if let Ok(mut archive) = ZipArchive::new(file) {
+                        if let Ok(mut entry) = archive.by_name(&img.entry_name) {
+                            if let Ok(mut out_f) = File::create(&img.image_path) {
+                                let _ = std::io::copy(&mut entry, &mut out_f);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    img.loaded = img.image_path.exists();
+}
+
+fn split_html_into_chapters(html: &str, base_dir: Option<PathBuf>, max_bytes: usize, label_prefix: &str) -> Vec<BookChapter> {
+    let mut chapters = Vec::new();
+    let mut start = 0usize;
+    let total = html.len();
+    let mut idx = 1usize;
+
+    while start < total {
+        let mut end = floor_char_boundary(html, (start + max_bytes).min(total));
+        if end < total {
+            let window = &html[start..end];
+            if let Some(pb) = window.rfind("<mbp:pagebreak") {
+                if pb > max_bytes / 4 { end = start + pb; }
+            } else if let Some(pe) = window.rfind("</p>") {
+                if pe > max_bytes / 4 { end = start + pe + 4; }
+            } else if let Some(br) = window.rfind("<br") {
+                if br > max_bytes / 3 { end = start + br; }
+            } else if let Some(sec) = window.rfind("</section>") {
+                if sec > max_bytes / 4 { end = start + sec + 10; }
+            }
+        }
+        if end <= start {
+            end = ceil_char_boundary(html, (start + 1).min(total));
+        }
+        let chunk = html[start..end].trim();
+        if !chunk.is_empty() {
+            let plain = strip_html_to_text(chunk);
+            let title = first_heading_from_html(chunk).unwrap_or_else(|| format!("{} {}", label_prefix, idx));
+            chapters.push(BookChapter {
+                title,
+                href_name: format!("{}_{}", label_prefix.to_ascii_lowercase(), idx),
+                content: ChapterContent::HtmlInline {
+                    html: chunk.to_string(),
+                    base_dir: base_dir.clone(),
+                    plain_text: plain,
+                },
+            });
+            idx += 1;
+        }
+        start = end;
+    }
+
+    if chapters.is_empty() {
+        chapters.push(BookChapter {
+            title: format!("{} 1", label_prefix),
+            href_name: format!("{}_1", label_prefix.to_ascii_lowercase()),
+            content: ChapterContent::HtmlInline {
+                html: "<p>Empty document.</p>".to_string(),
+                base_dir,
+                plain_text: String::new(),
+            },
+        });
+    }
+    chapters
+}
+
+fn strip_fb2_binaries(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(256_000));
+    let mut rest = raw;
+    while let Some(start) = rest.find("<binary") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        if let Some(end) = after.find("</binary>") {
+            rest = &after[end + 9..];
+        } else {
+            break;
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -1631,18 +1942,16 @@ fn load_mobi(path: &Path) -> Result<LoadedBook, String> {
     }
 
     let decoded = String::from_utf8_lossy(&raw_text).to_string();
-    let plain = strip_html_to_text(&decoded);
-    let toc = vec![TocEntry { title: title.clone(), level: 0, chapter_idx: 0, anchor: String::new() }];
+    let chapters = split_html_into_chapters(&decoded, None, 28_000, "Chapter");
+    let toc = chapters.iter().enumerate().map(|(i, c)| TocEntry {
+        title: c.title.clone(), level: 0, chapter_idx: i, anchor: String::new(),
+    }).collect();
     Ok(LoadedBook {
-        title: title.clone(),
+        title,
         author: "MOBI / Kindle".to_string(),
         format: "MOBI".to_string(),
         cover_path: None,
-        chapters: vec![BookChapter {
-            title,
-            href_name: "mobi".to_string(),
-            content: ChapterContent::HtmlInline { html: decoded, base_dir: None, plain_text: plain },
-        }],
+        chapters,
         toc,
         footnotes: HashMap::new(),
         imported_highlights: Vec::new(),
@@ -1655,27 +1964,47 @@ fn load_djvu(path: &Path) -> Result<LoadedBook, String> {
     let bid = book_id_for_path(path);
     let out_dir = cache_dir().join(&bid).join("djvu");
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-    let marker = out_dir.join(".djvu_v4");
-    if !marker.exists() {
-        let out_pattern = out_dir.join("page_%04d.ppm");
-        let status = Command::new("ddjvu").arg("-format=ppm").arg("-eachpage").arg(path).arg(&out_pattern).status()
-            .map_err(|e| format!("Install djvulibre-bin for DJVU: {}", e))?;
-        if !status.success() { return Err("ddjvu failed.".to_string()); }
-        let _ = fs::write(&marker, "1");
+    let n_out = Command::new("djvused").arg("-e").arg("n").arg(path)
+        .stderr(Stdio::null()).output()
+        .map_err(|e| format!("Install djvulibre-bin for DJVU: {}", e))?;
+    let total_pages: usize = String::from_utf8_lossy(&n_out.stdout).trim().parse().unwrap_or(0);
+    if total_pages == 0 {
+        return Err("Could not read DJVU page count.".to_string());
     }
-    let mut pages: Vec<PathBuf> = fs::read_dir(&out_dir).map_err(|e| e.to_string())?
-        .flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ppm")).collect();
-    pages.sort();
-    let cover_path = pages.first().cloned();
-    let chapters: Vec<BookChapter> = pages.into_iter().enumerate().map(|(i, p)| BookChapter {
-        title: format!("Page {}", i + 1), href_name: format!("djvu_{}", i + 1), content: ChapterContent::ImagePath(p),
-    }).collect();
+
+    let _ = fs::create_dir_all(covers_dir());
+    let cover_ppm = covers_dir().join(format!("{}_djvu.ppm", bid));
+    if !cover_ppm.exists() {
+        let _ = Command::new("ddjvu")
+            .arg("-format=ppm").arg("-page=1").arg("-size=360x520")
+            .arg(path).arg(&cover_ppm)
+            .stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+
+    let src = path.to_path_buf();
+    let mut chapters = Vec::with_capacity(total_pages);
+    for i in 0..total_pages {
+        let page_num = i + 1;
+        let dst = out_dir.join(format!("page_{:04}.ppm", page_num));
+        chapters.push(BookChapter {
+            title: format!("Page {}", page_num),
+            href_name: format!("djvu_{}", page_num),
+            content: ChapterContent::LazyImage(LazyImageData {
+                page_num,
+                image_path: dst,
+                source_path: src.clone(),
+                entry_name: String::new(),
+                kind: LazyImageKind::Djvu,
+                loaded: false,
+            }),
+        });
+    }
     let toc = chapters.iter().enumerate().map(|(i, c)| TocEntry { title: c.title.clone(), level: 0, chapter_idx: i, anchor: String::new() }).collect();
     Ok(LoadedBook {
         title: path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "DJVU".to_string()),
         author: "DJVU Document".to_string(),
         format: "DJVU".to_string(),
-        cover_path,
+        cover_path: if cover_ppm.exists() { Some(cover_ppm) } else { None },
         chapters,
         toc,
         footnotes: HashMap::new(),
@@ -1691,7 +2020,8 @@ fn load_chm(path: &Path) -> Result<LoadedBook, String> {
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let marker = out_dir.join(".chm_v4");
     if !marker.exists() {
-        let status = Command::new("7z").arg("x").arg("-y").arg(format!("-o{}", out_dir.display())).arg(path).status()
+        let status = Command::new("7z").arg("x").arg("-y").arg(format!("-o{}", out_dir.display())).arg(path)
+            .stdout(Stdio::null()).stderr(Stdio::null()).status()
             .map_err(|e| format!("Install p7zip-full for CHM: {}", e))?;
         if !status.success() { return Err("Failed to extract CHM.".to_string()); }
         let _ = fs::write(&marker, "1");
@@ -1701,12 +2031,13 @@ fn load_chm(path: &Path) -> Result<LoadedBook, String> {
     htmls.sort();
     let mut chapters = Vec::new();
     for (idx, hf) in htmls.into_iter().take(250).enumerate() {
-        if let Ok(raw) = fs::read_to_string(&hf) {
-            let plain = strip_html_to_text(&raw);
-            let title = first_heading_from_html(&raw).unwrap_or_else(|| format!("Topic {}", idx + 1));
-            let fname = hf.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            chapters.push(BookChapter { title, href_name: fname, content: ChapterContent::HtmlFile { path: hf, plain_text: plain } });
-        }
+        let fname = hf.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let fallback_title = hf.file_stem().map(|s| s.to_string_lossy().replace('_', " ")).unwrap_or_else(|| format!("Topic {}", idx + 1));
+        chapters.push(BookChapter {
+            title: fallback_title,
+            href_name: fname,
+            content: ChapterContent::HtmlFile { path: hf, plain_text: String::new() },
+        });
     }
     let toc = chapters.iter().enumerate().map(|(i, c)| TocEntry { title: c.title.clone(), level: 0, chapter_idx: i, anchor: String::new() }).collect();
     Ok(LoadedBook {
@@ -1737,25 +2068,29 @@ fn collect_files_by_ext(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
 
 fn load_fb2(path: &Path) -> Result<LoadedBook, String> {
     let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let title = first_heading_from_html(&raw).unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "FB2".to_string()));
-    let html_body = raw
+    let stripped = strip_fb2_binaries(&raw);
+    let title = first_heading_from_html(&stripped)
+        .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "FB2".to_string()));
+    let html_body = stripped
         .replace("<book-title>", "<h1>").replace("</book-title>", "</h1>")
         .replace("<subtitle>", "<h3>").replace("</subtitle>", "</h3>")
         .replace("<title>", "<h2>").replace("</title>", "</h2>")
         .replace("<emphasis>", "<em>").replace("</emphasis>", "</em>")
+        .replace("<cite>", "<blockquote>").replace("</cite>", "</blockquote>")
+        .replace("<poem>", "<blockquote class='poem'>").replace("</poem>", "</blockquote>")
+        .replace("<stanza>", "<p>").replace("</stanza>", "</p>")
+        .replace("<v>", "").replace("</v>", "<br/>")
         .replace("<empty-line/>", "<br/>");
-    let plain = strip_html_to_text(&html_body);
-    let toc = vec![TocEntry { title: title.clone(), level: 0, chapter_idx: 0, anchor: String::new() }];
+    let chapters = split_html_into_chapters(&html_body, path.parent().map(|p| p.to_path_buf()), 28_000, "Section");
+    let toc = chapters.iter().enumerate().map(|(i, c)| TocEntry {
+        title: c.title.clone(), level: 0, chapter_idx: i, anchor: String::new(),
+    }).collect();
     Ok(LoadedBook {
-        title: title.clone(),
+        title,
         author: "FictionBook".to_string(),
         format: "FB2".to_string(),
         cover_path: None,
-        chapters: vec![BookChapter {
-            title,
-            href_name: "fb2".to_string(),
-            content: ChapterContent::HtmlInline { html: html_body, base_dir: path.parent().map(|p| p.to_path_buf()), plain_text: plain },
-        }],
+        chapters,
         toc,
         footnotes: HashMap::new(),
         imported_highlights: Vec::new(),
@@ -1779,19 +2114,38 @@ fn load_cbz(path: &Path) -> Result<LoadedBook, String> {
         .collect();
     names.sort();
 
-    let mut chapters = Vec::new();
     let mut cover_path = None;
-    for (idx, name) in names.iter().enumerate() {
-        let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("png");
-        let target = out_dir.join(format!("page_{:04}.{}", idx + 1, ext));
-        if !target.exists() {
-            if let Ok(mut entry) = archive.by_name(name) {
-                if let Ok(mut out_f) = File::create(&target) { let _ = std::io::copy(&mut entry, &mut out_f); }
+    if let Some(first_name) = names.first() {
+        let ext = Path::new(first_name).extension().and_then(|e| e.to_str()).unwrap_or("png");
+        let cov_dst = out_dir.join(format!("page_0001.{}", ext));
+        if !cov_dst.exists() {
+            if let Ok(mut entry) = archive.by_name(first_name) {
+                if let Ok(mut out_f) = File::create(&cov_dst) {
+                    let _ = std::io::copy(&mut entry, &mut out_f);
+                }
             }
         }
-        if idx == 0 && target.exists() { cover_path = Some(target.clone()); }
-        chapters.push(BookChapter { title: format!("Page {}", idx + 1), href_name: format!("cbz_{}", idx + 1), content: ChapterContent::ImagePath(target) });
+        if cov_dst.exists() { cover_path = Some(cov_dst); }
     }
+
+    let src = path.to_path_buf();
+    let chapters: Vec<BookChapter> = names.into_iter().enumerate().map(|(idx, name)| {
+        let ext = Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or("png");
+        let target = out_dir.join(format!("page_{:04}.{}", idx + 1, ext));
+        let already = target.exists();
+        BookChapter {
+            title: format!("Page {}", idx + 1),
+            href_name: format!("cbz_{}", idx + 1),
+            content: ChapterContent::LazyImage(LazyImageData {
+                page_num: idx + 1,
+                image_path: target,
+                source_path: src.clone(),
+                entry_name: name,
+                kind: LazyImageKind::Cbz,
+                loaded: already,
+            }),
+        }
+    }).collect();
     let toc = chapters.iter().enumerate().map(|(i, c)| TocEntry { title: c.title.clone(), level: 0, chapter_idx: i, anchor: String::new() }).collect();
     Ok(LoadedBook {
         title: path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "CBZ".to_string()),
@@ -1809,8 +2163,21 @@ fn load_cbz(path: &Path) -> Result<LoadedBook, String> {
 
 fn load_html_file(path: &Path) -> Result<LoadedBook, String> {
     let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let plain = strip_html_to_text(&raw);
     let title = first_heading_from_html(&raw).unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "HTML".to_string()));
+    if raw.len() > 36_000 {
+        let base_dir = path.parent().map(|p| p.to_path_buf());
+        let chapters = split_html_into_chapters(&raw, base_dir, 28_000, "Section");
+        let toc: Vec<TocEntry> = chapters
+            .iter()
+            .enumerate()
+            .map(|(i, ch)| TocEntry { title: ch.title.clone(), level: 0, chapter_idx: i, anchor: String::new() })
+            .collect();
+        return Ok(LoadedBook {
+            title, author: "HTML Document".to_string(), format: "HTML".to_string(), cover_path: None,
+            chapters, toc, footnotes: HashMap::new(), imported_highlights: Vec::new(), imported_strokes: Vec::new(), imported_shapes: Vec::new(),
+        });
+    }
+    let plain = strip_html_to_text(&raw);
     let toc = vec![TocEntry { title: title.clone(), level: 0, chapter_idx: 0, anchor: String::new() }];
     Ok(LoadedBook {
         title: title.clone(), author: "HTML Document".to_string(), format: "HTML".to_string(), cover_path: None,
@@ -1834,8 +2201,15 @@ fn load_markdown(path: &Path) -> Result<LoadedBook, String> {
     for line in raw.lines() {
         if let Some(h) = line.strip_prefix("# ") {
             if !html_buf.is_empty() {
-                chapters.push(BookChapter { title: cur_title.clone(), href_name: String::new(), content: ChapterContent::HtmlInline { html: html_buf.clone(), base_dir: None, plain_text: plain_buf.clone() } });
-                html_buf.clear(); plain_buf.clear();
+                chapters.push(BookChapter {
+                    title: cur_title.clone(),
+                    href_name: String::new(),
+                    content: ChapterContent::HtmlInline {
+                        html: std::mem::take(&mut html_buf),
+                        base_dir: None,
+                        plain_text: std::mem::take(&mut plain_buf),
+                    },
+                });
             }
             cur_title = h.trim().to_string();
             html_buf.push_str(&format!("<h1>{}</h1>", escape_html(&cur_title)));
@@ -1869,8 +2243,16 @@ fn load_txt(path: &Path) -> Result<LoadedBook, String> {
         html_chunk.push_str(&format!("<p>{}</p>", escape_html(p).replace('\\n', "<br/>")));
         plain_chunk.push_str(p); plain_chunk.push(' ');
         if plain_chunk.len() >= 18000 {
-            chapters.push(BookChapter { title: format!("Part {}", part), href_name: String::new(), content: ChapterContent::HtmlInline { html: html_chunk.clone(), base_dir: None, plain_text: plain_chunk.clone() } });
-            html_chunk.clear(); plain_chunk.clear(); part += 1;
+            chapters.push(BookChapter {
+                title: format!("Part {}", part),
+                href_name: String::new(),
+                content: ChapterContent::HtmlInline {
+                    html: std::mem::take(&mut html_chunk),
+                    base_dir: None,
+                    plain_text: std::mem::take(&mut plain_chunk),
+                },
+            });
+            part += 1;
         }
     }
     if !html_chunk.is_empty() || chapters.is_empty() {

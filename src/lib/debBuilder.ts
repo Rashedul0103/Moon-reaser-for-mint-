@@ -664,11 +664,11 @@ export function generateRustDebBuildScript(project: DebProject): string {
     'if ! command -v cargo >/dev/null 2>&1; then',
     '  RUST_APT_PKGS="cargo rustc"',
     'fi',
-    'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y $RUST_APT_PKGS libgtk-3-dev "$WEBKIT_DEV" librsvg2-common pkg-config build-essential mupdf-tools qpdf sqlite3 libsecret-tools unzip poppler-utils djvulibre-bin p7zip-full speech-dispatcher curl rclone',
+    'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y $RUST_APT_PKGS libgtk-3-dev libcairo2-dev libpoppler-glib-dev "$WEBKIT_DEV" librsvg2-common pkg-config build-essential mupdf-tools qpdf sqlite3 libsecret-tools unzip poppler-utils djvulibre-bin p7zip-full speech-dispatcher curl rclone',
     'echo "Rust toolchain: $(rustc --version)"',
     '',
     'echo "2/4 Extracting Rust project files..."',
-    'rm -rf "$SRC_DIR/src" "$SRC_DIR/Cargo.toml" "$PKG_DIR"',
+    'rm -rf "$SRC_DIR/src" "$SRC_DIR/Cargo.toml" "$SRC_DIR/build.rs" "$PKG_DIR"',
     'mkdir -p "$SRC_DIR/src"',
     '',
   ];

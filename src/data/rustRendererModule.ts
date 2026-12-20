@@ -254,7 +254,7 @@ fn render_pdf_page_html(
     let ink_json = serde_json::to_string(&page_ink).unwrap_or_else(|_| "[]".to_string());
     let page_shapes: Vec<&PdfShape> = pdf_shapes.iter().filter(|s| s.page == page.page_num.saturating_sub(1)).collect();
     let shapes_json = serde_json::to_string(&page_shapes).unwrap_or_else(|_| "[]".to_string());
-    let search_json = serde_json::to_string(search_term).unwrap_or_else(|_| "\"\"".to_string());
+    let search_json = serde_json::to_string(search_term).unwrap_or_else(|_| "\\"\\"".to_string());
 
     let (cx0, cy0, cx1, cy1) = page.crop_box;
     let crop_style = if settings.pdf_auto_crop && (cx1 - cx0) > 0.2 && (cy1 - cy0) > 0.2 {
@@ -555,9 +555,9 @@ fn render_rich_html_doc(
     let chap_hls: Vec<&Highlight> = highlights.iter().filter(|h| h.chapter == chapter_idx).collect();
     let hls_json = serde_json::to_string(&chap_hls).unwrap_or_else(|_| "[]".to_string());
     let fn_json = serde_json::to_string(footnotes).unwrap_or_else(|_| "{}".to_string());
-    let search_json = serde_json::to_string(search_term).unwrap_or_else(|_| "\"\"".to_string());
-    let anchor_json = serde_json::to_string(initial_dom_anchor).unwrap_or_else(|_| "\"\"".to_string());
-    let frag_json = serde_json::to_string(initial_fragment).unwrap_or_else(|_| "\"\"".to_string());
+    let search_json = serde_json::to_string(search_term).unwrap_or_else(|_| "\\"\\"".to_string());
+    let anchor_json = serde_json::to_string(initial_dom_anchor).unwrap_or_else(|_| "\\"\\"".to_string());
+    let frag_json = serde_json::to_string(initial_fragment).unwrap_or_else(|_| "\\"\\"".to_string());
 
     let line_height = 1.35 + (settings.line_spacing as f32 * 0.04);
     let indent_em = if settings.first_line_indent { 1.6 } else { 0.0 };

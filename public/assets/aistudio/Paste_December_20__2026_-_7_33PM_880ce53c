@@ -1,0 +1,549 @@
+ Compiling pango v0.18.3
+   Compiling soup3 v0.5.0
+   Compiling gdk v0.18.2
+   Compiling webkit2gtk v2.0.2
+   Compiling mint-moon-reader-rs v4.0.1 (/home/runner/work/Moon-reaser-for-mint-/Moon-reaser-for-mint-/mint-moon-reader-rs-src)
+error: expected one of `)`, `,`, `.`, `?`, or an operator, found `""`
+   --> src/renderer.rs:257:79
+    |
+257 |     let search_json = serde_json::to_string(search_term).unwrap_or_else(|_| """".to_string());
+    |                                                                               -^
+    |                                                                               |
+    |                                                                               expected one of `)`, `,`, `.`, `?`, or an operator
+    |                                                                               help: missing `,`
+
+error: expected one of `)`, `,`, `.`, `?`, or an operator, found `""`
+   --> src/renderer.rs:558:79
+    |
+558 |     let search_json = serde_json::to_string(search_term).unwrap_or_else(|_| """".to_string());
+    |                                                                               -^
+    |                                                                               |
+    |                                                                               expected one of `)`, `,`, `.`, `?`, or an operator
+    |                                                                               help: missing `,`
+
+error: expected one of `)`, `,`, `.`, `?`, or an operator, found `""`
+   --> src/renderer.rs:559:86
+    |
+559 |     let anchor_json = serde_json::to_string(initial_dom_anchor).unwrap_or_else(|_| """".to_string());
+    |                                                                                      -^
+    |                                                                                      |
+    |                                                                                      expected one of `)`, `,`, `.`, `?`, or an operator
+    |                                                                                      help: missing `,`
+
+error: expected one of `)`, `,`, `.`, `?`, or an operator, found `""`
+   --> src/renderer.rs:560:82
+    |
+560 |     let frag_json = serde_json::to_string(initial_fragment).unwrap_or_else(|_| """".to_string());
+    |                                                                                  -^
+    |                                                                                  |
+    |                                                                                  expected one of `)`, `,`, `.`, `?`, or an operator
+    |                                                                                  help: missing `,`
+
+error[E0428]: the name `encode_url_path_segment` is defined multiple times
+  --> src/sync.rs:57:1
+   |
+17 | fn encode_url_path_segment(seg: &str) -> String {
+   | ----------------------------------------------- previous definition of the value `encode_url_path_segment` here
+...
+57 | fn encode_url_path_segment(seg: &str) -> String {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `encode_url_path_segment` redefined here
+   |
+   = note: `encode_url_path_segment` must be defined only once in the value namespace of this module
+
+error[E0428]: the name `encode_url_rel_path` is defined multiple times
+  --> src/sync.rs:69:1
+   |
+29 | fn encode_url_rel_path(rel: &str) -> String {
+   | ------------------------------------------- previous definition of the value `encode_url_rel_path` here
+...
+69 | fn encode_url_rel_path(rel: &str) -> String {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `encode_url_rel_path` redefined here
+   |
+   = note: `encode_url_rel_path` must be defined only once in the value namespace of this module
+
+error[E0428]: the name `percent_decode_str` is defined multiple times
+  --> src/sync.rs:77:1
+   |
+37 | fn percent_decode_str(s: &str) -> String {
+   | ---------------------------------------- previous definition of the value `percent_decode_str` here
+...
+77 | fn percent_decode_str(s: &str) -> String {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `percent_decode_str` redefined here
+   |
+   = note: `percent_decode_str` must be defined only once in the value namespace of this module
+
+error[E0432]: unresolved import `webkit2gtk::prelude`
+  --> src/main.rs:19:17
+   |
+19 | use webkit2gtk::prelude::*;
+   |                 ^^^^^^^ could not find `prelude` in `webkit2gtk`
+
+error[E0308]: mismatched types
+   --> src/renderer.rs:257:77
+    |
+257 |     let search_json = serde_json::to_string(search_term).unwrap_or_else(|_| """".to_string());
+    |                                                                             ^^ expected `String`, found `&str`
+    |
+help: try using a conversion method
+    |
+257 |     let search_json = serde_json::to_string(search_term).unwrap_or_else(|_| "".to_string()"".to_string());
+    |                                                                               ++++++++++++
+
+error[E0061]: this method takes 1 argument but 2 arguments were supplied
+   --> src/renderer.rs:257:58
+    |
+257 |     let search_json = serde_json::to_string(search_term).unwrap_or_else(|_| """".to_string());
+    |                                                          ^^^^^^^^^^^^^^       -------------- unexpected argument #2 of type `std::string::String`
+    |
+note: method defined here
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/result.rs:1613:17
+help: remove the extra argument
+    |
+257 -     let search_json = serde_json::to_string(search_term).unwrap_or_else(|_| """".to_string());
+257 +     let search_json = serde_json::to_string(search_term).unwrap_or_else(|_| "");
+    |
+
+error[E0308]: mismatched types
+   --> src/renderer.rs:558:77
+    |
+558 |     let search_json = serde_json::to_string(search_term).unwrap_or_else(|_| """".to_string());
+    |                                                                             ^^ expected `String`, found `&str`
+    |
+help: try using a conversion method
+    |
+558 |     let search_json = serde_json::to_string(search_term).unwrap_or_else(|_| "".to_string()"".to_string());
+    |                                                                               ++++++++++++
+
+error[E0061]: this method takes 1 argument but 2 arguments were supplied
+   --> src/renderer.rs:558:58
+    |
+558 |     let search_json = serde_json::to_string(search_term).unwrap_or_else(|_| """".to_string());
+    |                                                          ^^^^^^^^^^^^^^       -------------- unexpected argument #2 of type `std::string::String`
+    |
+note: method defined here
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/result.rs:1613:17
+help: remove the extra argument
+    |
+558 -     let search_json = serde_json::to_string(search_term).unwrap_or_else(|_| """".to_string());
+558 +     let search_json = serde_json::to_string(search_term).unwrap_or_else(|_| "");
+    |
+
+error[E0308]: mismatched types
+   --> src/renderer.rs:559:84
+    |
+559 |     let anchor_json = serde_json::to_string(initial_dom_anchor).unwrap_or_else(|_| """".to_string());
+    |                                                                                    ^^ expected `String`, found `&str`
+    |
+help: try using a conversion method
+    |
+559 |     let anchor_json = serde_json::to_string(initial_dom_anchor).unwrap_or_else(|_| "".to_string()"".to_string());
+    |                                                                                      ++++++++++++
+
+error[E0061]: this method takes 1 argument but 2 arguments were supplied
+   --> src/renderer.rs:559:65
+    |
+559 |     let anchor_json = serde_json::to_string(initial_dom_anchor).unwrap_or_else(|_| """".to_string());
+    |                                                                 ^^^^^^^^^^^^^^       -------------- unexpected argument #2 of type `std::string::String`
+    |
+note: method defined here
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/result.rs:1613:17
+help: remove the extra argument
+    |
+559 -     let anchor_json = serde_json::to_string(initial_dom_anchor).unwrap_or_else(|_| """".to_string());
+559 +     let anchor_json = serde_json::to_string(initial_dom_anchor).unwrap_or_else(|_| "");
+    |
+
+error[E0308]: mismatched types
+   --> src/renderer.rs:560:80
+    |
+560 |     let frag_json = serde_json::to_string(initial_fragment).unwrap_or_else(|_| """".to_string());
+    |                                                                                ^^ expected `String`, found `&str`
+    |
+help: try using a conversion method
+    |
+560 |     let frag_json = serde_json::to_string(initial_fragment).unwrap_or_else(|_| "".to_string()"".to_string());
+    |                                                                                  ++++++++++++
+
+error[E0061]: this method takes 1 argument but 2 arguments were supplied
+   --> src/renderer.rs:560:61
+    |
+560 |     let frag_json = serde_json::to_string(initial_fragment).unwrap_or_else(|_| """".to_string());
+    |                                                             ^^^^^^^^^^^^^^       -------------- unexpected argument #2 of type `std::string::String`
+    |
+note: method defined here
+   --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/result.rs:1613:17
+help: remove the extra argument
+    |
+560 -     let frag_json = serde_json::to_string(initial_fragment).unwrap_or_else(|_| """".to_string());
+560 +     let frag_json = serde_json::to_string(initial_fragment).unwrap_or_else(|_| "");
+    |
+
+error[E0034]: multiple applicable items in scope
+   --> src/main.rs:491:13
+    |
+491 |     toc_col.pack_start(&toc_cell, true);
+    |             ^^^^^^^^^^ multiple `pack_start` found
+    |
+    = note: candidate #1 is defined in an impl of the trait `gtk::prelude::CellLayoutExt` for the type `O`
+    = note: candidate #2 is defined in an impl of the trait `gtk::prelude::TreeViewColumnExt` for the type `O`
+help: disambiguate the method for candidate #1
+    |
+491 -     toc_col.pack_start(&toc_cell, true);
+491 +     gtk::prelude::CellLayoutExt::pack_start(&toc_col, &toc_cell, true);
+    |
+help: disambiguate the method for candidate #2
+    |
+491 -     toc_col.pack_start(&toc_cell, true);
+491 +     gtk::prelude::TreeViewColumnExt::pack_start(&toc_col, &toc_cell, true);
+    |
+
+error[E0034]: multiple applicable items in scope
+   --> src/main.rs:492:13
+    |
+492 |     toc_col.add_attribute(&toc_cell, "text", 0);
+    |             ^^^^^^^^^^^^^ multiple `add_attribute` found
+    |
+    = note: candidate #1 is defined in an impl of the trait `gtk::prelude::CellLayoutExt` for the type `O`
+    = note: candidate #2 is defined in an impl of the trait `gtk::prelude::TreeViewColumnExt` for the type `O`
+help: disambiguate the method for candidate #1
+    |
+492 -     toc_col.add_attribute(&toc_cell, "text", 0);
+492 +     gtk::prelude::CellLayoutExt::add_attribute(&toc_col, &toc_cell, "text", 0);
+    |
+help: disambiguate the method for candidate #2
+    |
+492 -     toc_col.add_attribute(&toc_cell, "text", 0);
+492 +     gtk::prelude::TreeViewColumnExt::add_attribute(&toc_col, &toc_cell, "text", 0);
+    |
+
+error[E0599]: the method `title` exists for reference `&WebView`, but its trait bounds were not satisfied
+   --> src/main.rs:649:37
+    |
+649 |               let Some(title_gs) = wv.title() else { return };
+    |                                       ^^^^^
+    |
+   ::: /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/glib-0.18.5/src/object.rs:622:9
+    |
+622 | /         $visibility struct $name $(<$($generic $(: $bound $(+ $bound2)*)?),+>)? {
+623 | |             inner: $crate::object::TypedObjectRef<$impl_type, $parent_type>,
+624 | |             phantom: std::marker::PhantomData<($($($generic),+)?)>,
+625 | |         }
+    | |_________- doesn't satisfy 14 bounds
+    |
+    = note: the following trait bounds were not satisfied:
+            `WebView: IsA<ColorButton>`
+            which is required by `WebView: gtk::prelude::ColorButtonExt`
+            `WebView: IsA<FileChooserButton>`
+            which is required by `WebView: gtk::prelude::FileChooserButtonExt`
+            `WebView: IsA<FontButton>`
+            which is required by `WebView: gtk::prelude::FontButtonExt`
+            `WebView: IsA<HeaderBar>`
+            which is required by `WebView: gtk::prelude::HeaderBarExt`
+            `WebView: IsA<NativeDialog>`
+            which is required by `WebView: gtk::prelude::NativeDialogExt`
+            `WebView: IsA<TreeViewColumn>`
+            which is required by `WebView: gtk::prelude::TreeViewColumnExt`
+            `WebView: IsA<gtk::Window>`
+            which is required by `WebView: gtk::prelude::GtkWindowExt`
+            `&WebView: IsA<ColorButton>`
+            which is required by `&WebView: gtk::prelude::ColorButtonExt`
+            `&WebView: IsA<FileChooserButton>`
+            which is required by `&WebView: gtk::prelude::FileChooserButtonExt`
+            `&WebView: IsA<FontButton>`
+            which is required by `&WebView: gtk::prelude::FontButtonExt`
+            `&WebView: IsA<HeaderBar>`
+            which is required by `&WebView: gtk::prelude::HeaderBarExt`
+            `&WebView: IsA<NativeDialog>`
+            which is required by `&WebView: gtk::prelude::NativeDialogExt`
+            `&WebView: IsA<TreeViewColumn>`
+            which is required by `&WebView: gtk::prelude::TreeViewColumnExt`
+            `&WebView: IsA<gtk::Window>`
+            which is required by `&WebView: gtk::prelude::GtkWindowExt`
+    = help: items from traits can only be used if the trait is in scope
+help: trait `WebViewExt` which provides `title` is implemented but not in scope; perhaps you want to import it
+    |
+  1 + use webkit2gtk::WebViewExt;
+    |
+
+error[E0599]: no method named `run_javascript` found for struct `WebView` in the current scope
+    --> src/main.rs:1066:20
+     |
+1066 |                 wv.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+     |                    ^^^^^^^^^^^^^^
+     |
+    ::: /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1469:6
+     |
+1469 |   fn run_javascript<P: FnOnce(Result<JavascriptResult, glib::Error>) + 'static>(
+     |      -------------- the method is available for `WebView` here
+     |
+     = help: items from traits can only be used if the trait is in scope
+help: there is a method `run_javascript_future` with a similar name, but with different arguments
+    --> /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1520:3
+     |
+1520 | /   fn run_javascript_future(
+1521 | |     &self,
+1522 | |     script: &str,
+1523 | |   ) -> Pin<Box_<dyn std::future::Future<Output = Result<JavascriptResult, glib::Error>> + 'static>>
+     | |___________________________________________________________________________________________________^
+help: trait `WebViewExt` which provides `run_javascript` is implemented but not in scope; perhaps you want to import it
+     |
+   1 + use webkit2gtk::WebViewExt;
+     |
+
+error[E0599]: no method named `run_javascript` found for struct `WebView` in the current scope
+    --> src/main.rs:1078:20
+     |
+1078 |                 wv.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+     |                    ^^^^^^^^^^^^^^
+     |
+    ::: /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1469:6
+     |
+1469 |   fn run_javascript<P: FnOnce(Result<JavascriptResult, glib::Error>) + 'static>(
+     |      -------------- the method is available for `WebView` here
+     |
+     = help: items from traits can only be used if the trait is in scope
+help: there is a method `run_javascript_future` with a similar name, but with different arguments
+    --> /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1520:3
+     |
+1520 | /   fn run_javascript_future(
+1521 | |     &self,
+1522 | |     script: &str,
+1523 | |   ) -> Pin<Box_<dyn std::future::Future<Output = Result<JavascriptResult, glib::Error>> + 'static>>
+     | |___________________________________________________________________________________________________^
+help: trait `WebViewExt` which provides `run_javascript` is implemented but not in scope; perhaps you want to import it
+     |
+   1 + use webkit2gtk::WebViewExt;
+     |
+
+error[E0599]: no method named `run_javascript` found for struct `WebView` in the current scope
+    --> src/main.rs:1167:27
+     |
+1167 |                 s.webview.run_javascript("if(window.moonClearSearch) window.moonClearSearch();", None::<&gio::Cancellable>, |_| {});
+     |                           ^^^^^^^^^^^^^^
+     |
+    ::: /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1469:6
+     |
+1469 |   fn run_javascript<P: FnOnce(Result<JavascriptResult, glib::Error>) + 'static>(
+     |      -------------- the method is available for `WebView` here
+     |
+     = help: items from traits can only be used if the trait is in scope
+help: there is a method `run_javascript_future` with a similar name, but with different arguments
+    --> /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1520:3
+     |
+1520 | /   fn run_javascript_future(
+1521 | |     &self,
+1522 | |     script: &str,
+1523 | |   ) -> Pin<Box_<dyn std::future::Future<Output = Result<JavascriptResult, glib::Error>> + 'static>>
+     | |___________________________________________________________________________________________________^
+help: trait `WebViewExt` which provides `run_javascript` is implemented but not in scope; perhaps you want to import it
+     |
+   1 + use webkit2gtk::WebViewExt;
+     |
+
+error[E0308]: mismatched types
+    --> src/main.rs:1999:20
+     |
+1999 |     dlg.add_filter(&flt);
+     |         ---------- ^^^^ expected `FileFilter`, found `&FileFilter`
+     |         |
+     |         arguments to this method are incorrect
+     |
+note: method defined here
+    --> /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gtk-0.18.2/src/auto/file_chooser.rs:33:8
+     |
+  33 |     fn add_filter(&self, filter: FileFilter) {
+     |        ^^^^^^^^^^
+note: the `add_filter` call is resolved to the method in `gtk::prelude::FileChooserExt`, shadowing the method of the same name on trait `gtk::prelude::RecentChooserExt`
+    --> src/main.rs:1999:9
+     |
+  10 | use gtk::prelude::*;
+     |     ------------ `gtk::prelude::FileChooserExt` imported here
+...
+1999 |     dlg.add_filter(&flt);
+     |         ^^^^^^^^^^ refers to `gtk::prelude::FileChooserExt::add_filter`
+help: consider removing the borrow
+     |
+1999 -     dlg.add_filter(&flt);
+1999 +     dlg.add_filter(flt);
+     |
+help: you might have meant to call the other method; you can use the fully-qualified path to call it explicitly
+     |
+1999 -     dlg.add_filter(&flt);
+1999 +     <_ as gtk::prelude::RecentChooserExt>::add_filter(&dlg, &flt);
+     |
+
+error[E0599]: no method named `load_uri` found for struct `WebView` in the current scope
+    --> src/main.rs:2271:19
+     |
+2271 |     out_uri_opt.0.load_uri(&out_uri_opt.1);
+     |                   ^^^^^^^^
+     |
+    ::: /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1425:6
+     |
+1425 |   fn load_uri(&self, uri: &str) {
+     |      -------- the method is available for `WebView` here
+     |
+     = help: items from traits can only be used if the trait is in scope
+help: trait `WebViewExt` which provides `load_uri` is implemented but not in scope; perhaps you want to import it
+     |
+   1 + use webkit2gtk::WebViewExt;
+     |
+help: there is a method `download_uri` with a similar name
+     |
+2271 |     out_uri_opt.0.download_uri(&out_uri_opt.1);
+     |                   ++++
+
+error[E0599]: no method named `run_javascript` found for struct `WebView` in the current scope
+    --> src/main.rs:2356:8
+     |
+2356 |     wv.run_javascript(&format!("if(window.moonTurnPage) window.moonTurnPage({});", delta), None::<&gio::Cancellable>, |_| {});
+     |        ^^^^^^^^^^^^^^
+     |
+    ::: /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1469:6
+     |
+1469 |   fn run_javascript<P: FnOnce(Result<JavascriptResult, glib::Error>) + 'static>(
+     |      -------------- the method is available for `WebView` here
+     |
+     = help: items from traits can only be used if the trait is in scope
+help: there is a method `run_javascript_future` with a similar name, but with different arguments
+    --> /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1520:3
+     |
+1520 | /   fn run_javascript_future(
+1521 | |     &self,
+1522 | |     script: &str,
+1523 | |   ) -> Pin<Box_<dyn std::future::Future<Output = Result<JavascriptResult, glib::Error>> + 'static>>
+     | |___________________________________________________________________________________________________^
+help: trait `WebViewExt` which provides `run_javascript` is implemented but not in scope; perhaps you want to import it
+     |
+   1 + use webkit2gtk::WebViewExt;
+     |
+
+error[E0599]: no method named `run_javascript` found for struct `WebView` in the current scope
+    --> src/main.rs:2691:12
+     |
+2691 |         wv.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+     |            ^^^^^^^^^^^^^^
+     |
+    ::: /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1469:6
+     |
+1469 |   fn run_javascript<P: FnOnce(Result<JavascriptResult, glib::Error>) + 'static>(
+     |      -------------- the method is available for `WebView` here
+     |
+     = help: items from traits can only be used if the trait is in scope
+help: there is a method `run_javascript_future` with a similar name, but with different arguments
+    --> /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1520:3
+     |
+1520 | /   fn run_javascript_future(
+1521 | |     &self,
+1522 | |     script: &str,
+1523 | |   ) -> Pin<Box_<dyn std::future::Future<Output = Result<JavascriptResult, glib::Error>> + 'static>>
+     | |___________________________________________________________________________________________________^
+help: trait `WebViewExt` which provides `run_javascript` is implemented but not in scope; perhaps you want to import it
+     |
+   1 + use webkit2gtk::WebViewExt;
+     |
+
+error[E0599]: no method named `run_javascript` found for struct `WebView` in the current scope
+    --> src/main.rs:2728:19
+     |
+2728 |         s.webview.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+     |                   ^^^^^^^^^^^^^^
+     |
+    ::: /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1469:6
+     |
+1469 |   fn run_javascript<P: FnOnce(Result<JavascriptResult, glib::Error>) + 'static>(
+     |      -------------- the method is available for `WebView` here
+     |
+     = help: items from traits can only be used if the trait is in scope
+help: there is a method `run_javascript_future` with a similar name, but with different arguments
+    --> /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1520:3
+     |
+1520 | /   fn run_javascript_future(
+1521 | |     &self,
+1522 | |     script: &str,
+1523 | |   ) -> Pin<Box_<dyn std::future::Future<Output = Result<JavascriptResult, glib::Error>> + 'static>>
+     | |___________________________________________________________________________________________________^
+help: trait `WebViewExt` which provides `run_javascript` is implemented but not in scope; perhaps you want to import it
+     |
+   1 + use webkit2gtk::WebViewExt;
+     |
+
+error[E0599]: no method named `run_javascript` found for struct `WebView` in the current scope
+    --> src/main.rs:2873:40
+     |
+2873 |                 st_ui.borrow().webview.run_javascript(&js, None::<&gio::Cancellable>, |_| {});
+     |                                        ^^^^^^^^^^^^^^
+     |
+    ::: /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1469:6
+     |
+1469 |   fn run_javascript<P: FnOnce(Result<JavascriptResult, glib::Error>) + 'static>(
+     |      -------------- the method is available for `WebView` here
+     |
+     = help: items from traits can only be used if the trait is in scope
+help: there is a method `run_javascript_future` with a similar name, but with different arguments
+    --> /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1520:3
+     |
+1520 | /   fn run_javascript_future(
+1521 | |     &self,
+1522 | |     script: &str,
+1523 | |   ) -> Pin<Box_<dyn std::future::Future<Output = Result<JavascriptResult, glib::Error>> + 'static>>
+     | |___________________________________________________________________________________________________^
+help: trait `WebViewExt` which provides `run_javascript` is implemented but not in scope; perhaps you want to import it
+     |
+   1 + use webkit2gtk::WebViewExt;
+     |
+
+error[E0599]: no method named `run_javascript` found for struct `WebView` in the current scope
+    --> src/main.rs:2882:27
+     |
+2882 | ...   s.webview.run_javascript("if(window.moonFocusSentence) window.moonFocusSentence('');", None::<&gio::Cancellable>, |_| {});
+     |                 ^^^^^^^^^^^^^^
+     |
+    ::: /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1469:6
+     |
+1469 |   fn run_javascript<P: FnOnce(Result<JavascriptResult, glib::Error>) + 'static>(
+     |      -------------- the method is available for `WebView` here
+     |
+     = help: items from traits can only be used if the trait is in scope
+help: there is a method `run_javascript_future` with a similar name, but with different arguments
+    --> /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1520:3
+     |
+1520 | /   fn run_javascript_future(
+1521 | |     &self,
+1522 | |     script: &str,
+1523 | |   ) -> Pin<Box_<dyn std::future::Future<Output = Result<JavascriptResult, glib::Error>> + 'static>>
+     | |___________________________________________________________________________________________________^
+help: trait `WebViewExt` which provides `run_javascript` is implemented but not in scope; perhaps you want to import it
+     |
+   1 + use webkit2gtk::WebViewExt;
+     |
+
+error[E0599]: no method named `run_javascript` found for struct `WebView` in the current scope
+    --> src/main.rs:2921:8
+     |
+2921 |     wv.run_javascript("if(window.moonFocusSentence) window.moonFocusSentence('');", None::<&gio::Cancellable>, |_| {});
+     |        ^^^^^^^^^^^^^^
+     |
+    ::: /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1469:6
+     |
+1469 |   fn run_javascript<P: FnOnce(Result<JavascriptResult, glib::Error>) + 'static>(
+     |      -------------- the method is available for `WebView` here
+     |
+     = help: items from traits can only be used if the trait is in scope
+help: there is a method `run_javascript_future` with a similar name, but with different arguments
+    --> /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/webkit2gtk-2.0.2/src/auto/web_view.rs:1520:3
+     |
+1520 | /   fn run_javascript_future(
+1521 | |     &self,
+1522 | |     script: &str,
+1523 | |   ) -> Pin<Box_<dyn std::future::Future<Output = Result<JavascriptResult, glib::Error>> + 'static>>
+     | |___________________________________________________________________________________________________^
+help: trait `WebViewExt` which provides `run_javascript` is implemented but not in scope; perhaps you want to import it
+     |
+   1 + use webkit2gtk::WebViewExt;
+     |
+
+Some errors have detailed explanations: E0034, E0061, E0308, E0428, E0432, E0599.
+For more information about an error, try `rustc --explain E0034`.
+error: could not compile `mint-moon-reader-rs` (bin "mint-moon-reader-rs") due to 30 previous errors
+Error: Process completed with exit code 101.

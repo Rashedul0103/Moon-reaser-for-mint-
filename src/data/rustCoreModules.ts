@@ -782,46 +782,6 @@ fn percent_decode_str(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn encode_url_path_segment(seg: &str) -> String {
-    let mut out = String::new();
-    for b in seg.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
-            out.push(*b as char);
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
-    }
-    out
-}
-
-fn encode_url_rel_path(rel: &str) -> String {
-    rel.split('/')
-        .filter(|s| !s.is_empty())
-        .map(encode_url_path_segment)
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-fn percent_decode_str(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(v) = u8::from_str_radix(hex, 16) {
-                    out.push(v);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).to_string()
-}
-
 // Android Moon+ Reader Pro .po format:
 // "<unix_ms>*<chapter>@0#<char_offset>:<pct>%"
 pub fn format_moon_po(timestamp_ms: u64, chapter: usize, char_offset: usize, pct: u8) -> String {

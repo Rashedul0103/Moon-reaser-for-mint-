@@ -21,8 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use webkit2gtk::prelude::*;
-use webkit2gtk::WebView;
+use webkit2gtk::{WebView, WebViewExt};
 
 use formats::{
     export_pdf_with_annotations, fetch_opds_feed, is_supported_extension, load_book,
@@ -493,8 +492,8 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
     toc_view.set_headers_visible(false);
     let toc_col = gtk::TreeViewColumn::new();
     let toc_cell = gtk::CellRendererText::new();
-    toc_col.pack_start(&toc_cell, true);
-    toc_col.add_attribute(&toc_cell, "text", 0);
+    gtk::prelude::TreeViewColumnExt::pack_start(&toc_col, &toc_cell, true);
+    gtk::prelude::TreeViewColumnExt::add_attribute(&toc_col, &toc_cell, "text", 0);
     toc_view.append_column(&toc_col);
     let toc_scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
     toc_scroll.add(&toc_view);
@@ -2009,7 +2008,7 @@ fn open_book_dialog(state: &Rc<RefCell<AppState>>) {
     let flt = gtk::FileFilter::new();
     flt.set_name(Some("E-Books (EPUB, PDF, DOCX, MOBI, DJVU, CHM, FB2, CBZ, TXT, MD, HTML)"));
     for pat in ["*.epub", "*.pdf", "*.docx", "*.mobi", "*.prc", "*.azw", "*.djvu", "*.chm", "*.fb2", "*.cbz", "*.txt", "*.md", "*.html", "*.htm"] { flt.add_pattern(pat); }
-    dlg.add_filter(&flt);
+    dlg.add_filter(flt);
     if dlg.run() == gtk::ResponseType::Accept {
         if let Some(p) = dlg.filename() { dlg.close(); open_book_path(state, &p); return; }
     }

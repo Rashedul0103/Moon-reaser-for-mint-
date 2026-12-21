@@ -26,8 +26,9 @@ import { IconDesigner } from './components/IconDesigner';
 import { FilesEditor } from './components/FilesEditor';
 import { PackageInspector } from './components/PackageInspector';
 import { InstallGuide } from './components/InstallGuide';
+import { MoonReaderPreview } from './preview/MoonReaderPreview';
 
-type TopView = 'workspace' | 'templates' | 'guide';
+type TopView = 'workspace' | 'templates' | 'preview' | 'guide';
 type WorkspaceTab = 'metadata' | 'launcher' | 'files' | 'scripts' | 'export';
 
 const STORAGE_KEY = 'mintdeb_studio_project_v7';
@@ -259,6 +260,17 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={() => setTopView('preview')}
+              className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
+                topView === 'preview'
+                  ? 'border-emerald-700 text-slate-900'
+                  : 'border-transparent hover:text-slate-900'
+              }`}
+            >
+              App Preview
+            </button>
+            <button
+              type="button"
               onClick={() => setTopView('guide')}
               className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
                 topView === 'guide'
@@ -299,6 +311,14 @@ export default function App() {
               Dismiss
             </button>
           </div>
+        )}
+
+        {topView === 'preview' && (
+          <MoonReaderPreview
+            project={project}
+            iconPngBytes={iconPngBytes}
+            onBackToWorkspace={() => setTopView('workspace')}
+          />
         )}
 
         {topView === 'templates' && (

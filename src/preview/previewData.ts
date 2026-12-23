@@ -44,6 +44,41 @@ export type PdfTool =
   | 'stamp'
   | 'note';
 
+export type TapZoneAction =
+  | 'prev_page'
+  | 'next_page'
+  | 'toggle_hud'
+  | 'bookmark'
+  | 'toggle_night'
+  | 'toggle_tts'
+  | 'open_toc'
+  | 'open_aa'
+  | 'none';
+
+export const DEFAULT_TAP_ZONES: TapZoneAction[] = [
+  'prev_page', 'toggle_hud', 'next_page',
+  'prev_page', 'toggle_hud', 'next_page',
+  'prev_page', 'open_aa',    'next_page',
+];
+
+export const TAP_ZONE_OPTIONS: Array<{ id: TapZoneAction; label: string; short: string }> = [
+  { id: 'prev_page', label: 'Previous Page', short: 'Prev' },
+  { id: 'next_page', label: 'Next Page', short: 'Next' },
+  { id: 'toggle_hud', label: 'Show/Hide Toolbar', short: 'Toolbar' },
+  { id: 'bookmark', label: 'Add Bookmark', short: 'Mark' },
+  { id: 'toggle_night', label: 'Day / Night', short: 'Night' },
+  { id: 'toggle_tts', label: 'Start/Stop TTS', short: 'TTS' },
+  { id: 'open_toc', label: 'Toggle TOC', short: 'TOC' },
+  { id: 'open_aa', label: 'Open Aa Options', short: 'Aa' },
+  { id: 'none', label: 'Disabled', short: 'Off' },
+];
+
+export const TAP_ZONE_LABELS = [
+  'Top Left', 'Top Center', 'Top Right',
+  'Mid Left', 'Center', 'Mid Right',
+  'Bottom Left', 'Bottom Center', 'Bottom Right',
+];
+
 export interface PreviewSettings {
   shelfStyle: ShelfStyle;
   theme: string;
@@ -63,7 +98,8 @@ export interface PreviewSettings {
   dualPageSpread: boolean;
   dropCaps: boolean;
   readingRuler: boolean;
-  preferRichWeb: boolean;
+  pdfArticleCols: 0 | 2 | 3;
+  tapZones: TapZoneAction[];
   showTitleInStatus: boolean;
   showPercentInStatus: boolean;
   showEtaInStatus: boolean;
@@ -90,7 +126,8 @@ export const DEFAULT_PREVIEW_SETTINGS: PreviewSettings = {
   dualPageSpread: false,
   dropCaps: true,
   readingRuler: false,
-  preferRichWeb: false,
+  pdfArticleCols: 0,
+  tapZones: [...DEFAULT_TAP_ZONES],
   showTitleInStatus: true,
   showPercentInStatus: true,
   showEtaInStatus: true,
@@ -151,12 +188,15 @@ export interface BookmarkItem {
   createdAt: string;
 }
 
+export type HighlightStyle = 'highlight' | 'underline' | 'wavy' | 'strike';
+
 export interface HighlightItem {
   id: string;
   bookId: string;
   page: number;
   quote: string;
   color: 'yellow' | 'green' | 'blue' | 'pink';
+  style?: HighlightStyle;
   note?: string;
 }
 
@@ -305,7 +345,7 @@ export const PDF_PAGES: PdfSamplePage[] = [
       rows: [
         ['Native Poppler + Cairo', '58–84 MB', 'True Vector', 'Zero'],
         ['Native Pango + Cairo', '42–62 MB', 'True Vector', 'Zero'],
-        ['Rich Web Mode (on-demand)', '180–260 MB', 'CSS / DOM', 'Cache Only'],
+        ['Image / CBZ (Cairo)', '38–64 MB', 'Lanczos Fit', 'Zero'],
       ],
     },
   },
@@ -326,7 +366,7 @@ export const PDF_PAGES: PdfSamplePage[] = [
     title: 'Cache Budget for 4 GB RAM + HDD Systems',
     paragraphs: [
       'Shelf covers decode one book at a time on the GTK idle queue so opening a library with hundreds of ebooks never stalls the window or saturates disk seeks. Once decoded, covers are resized to 160×220 px thumbnails before entering the display model.',
-      'Returning from Reader view to My Shelf immediately releases any optional WebKit2GTK view so idle desktop footprint drops right back under the 100 MB ceiling.',
+      'Returning from Reader view to My Shelf immediately releases active page surfaces, Pango layouts, and chapter buffers so idle desktop footprint stays lightweight (target verified on Linux Mint).',
     ],
     link: { label: 'Proceed to Section 5 — Annotations (p. 5) →', targetPage: 5 },
     table: {
@@ -432,7 +472,7 @@ export const REFLOW_PAGES: Record<string, ReflowPage[]> = {
       heading: 'Speed Without Waste',
       paragraphs: [
         'Fast software does not rely on brute-force hardware. It refuses to hold idle megabytes hostage, decodes thumbnails politely one by one, and reacts to every tap without waiting on a bloated script engine.',
-        'Toggle Rich Web Mode inside Aa Options to compare the lightweight native Pango/Cairo path against the on-demand WebKit2GTK mode built for complex styled ebooks.',
+        'With no embedded browser engine linked into the binary, startup stays snappy and every format renders directly through Poppler-GLib, Pango, and Cairo.',
       ],
     },
     {

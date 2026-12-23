@@ -651,20 +651,13 @@ export function generateRustDebBuildScript(project: DebProject): string {
     'SRC_DIR="$PWD/${PKG_NAME}-src"',
     'PKG_DIR="$PWD/${PKG_NAME}_${PKG_VER}_${ARCH}"',
     '',
-    'echo "1/4 Installing Rust toolchain, WebKit2GTK, and MuPDF dependencies via apt..."',
+    'echo "1/4 Installing Rust toolchain, GTK3, Poppler, and MuPDF dependencies via apt..."',
     'sudo apt-get update',
-    'if apt-cache show libwebkit2gtk-4.1-dev >/dev/null 2>&1; then',
-    '  WEBKIT_DEV="libwebkit2gtk-4.1-dev"',
-    '  WEBKIT_CRATE="2.0"',
-    'else',
-    '  WEBKIT_DEV="libwebkit2gtk-4.0-dev"',
-    '  WEBKIT_CRATE="0.18"',
-    'fi',
     'RUST_APT_PKGS=""',
     'if ! command -v cargo >/dev/null 2>&1; then',
     '  RUST_APT_PKGS="cargo rustc"',
     'fi',
-    'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y $RUST_APT_PKGS libgtk-3-dev libcairo2-dev libpoppler-glib-dev "$WEBKIT_DEV" librsvg2-common pkg-config build-essential mupdf-tools qpdf sqlite3 libsecret-tools unzip poppler-utils djvulibre-bin p7zip-full speech-dispatcher curl rclone',
+    'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y $RUST_APT_PKGS libgtk-3-dev libcairo2-dev libpoppler-glib-dev librsvg2-common pkg-config build-essential mupdf-tools qpdf sqlite3 libsecret-tools unzip poppler-utils djvulibre-bin p7zip-full speech-dispatcher curl rclone',
     'echo "Rust toolchain: $(rustc --version)"',
     '',
     'echo "2/4 Extracting Rust project files..."',
@@ -688,10 +681,6 @@ export function generateRustDebBuildScript(project: DebProject): string {
     lines.push('');
   }
 
-  lines.push('if [ "$WEBKIT_CRATE" = "0.18" ] && [ -f "$SRC_DIR/Cargo.toml" ]; then');
-  lines.push('  sed -i \'s/webkit2gtk = "2.0"/webkit2gtk = "0.18"/\' "$SRC_DIR/Cargo.toml"');
-  lines.push('fi');
-  lines.push('');
   lines.push('echo "3/4 Compiling release binary (optimized for low-memory PCs)..."');
   lines.push('(cd "$SRC_DIR" && cargo build --release)');
   lines.push('');

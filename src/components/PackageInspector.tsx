@@ -55,7 +55,7 @@ export function PackageInspector({
             Native Rust Compilation on Linux Mint
           </div>
           <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-            Because this browser workspace does not include a Rust (<span className="font-mono">cargo</span>) compiler, download the build script below and run it on your Linux Mint PC. It automatically installs <span className="font-mono">cargo</span>, GTK3/WebKit2GTK dev headers, <span className="font-mono">librsvg2-common</span>, <span className="font-mono">mupdf-tools</span>, and <span className="font-mono">qpdf</span>, compiles an optimized release binary, and packages a ready-to-install <span className="font-mono">.deb</span> for your PC architecture.
+            Because this browser workspace does not include a Rust (<span className="font-mono">cargo</span>) compiler, download the build script below and run it on your Linux Mint PC. It automatically installs <span className="font-mono">cargo</span>, GTK3/Poppler-GLib dev headers, <span className="font-mono">librsvg2-common</span>, <span className="font-mono">mupdf-tools</span>, and <span className="font-mono">qpdf</span>, compiles an optimized release binary, and packages a ready-to-install <span className="font-mono">.deb</span> for your PC architecture.
           </p>
         </div>
       )}

@@ -6,10 +6,11 @@ import {
   ChevronLeft,
   ChevronRight,
   Cloud,
+  Copy,
   FolderOpen,
   Globe,
   Grid2x2,
-  Highlighter,
+  Languages,
   List,
   Maximize2,
   Menu,
@@ -19,7 +20,9 @@ import {
   Pause,
   Play,
   Plus,
+  Quote,
   Search,
+  Sparkles,
   Star,
   Sun,
   Trash2,
@@ -36,25 +39,30 @@ import {
 } from 'lucide-react';
 import type { DebProject } from '../lib/debBuilder';
 import {
+  DEFAULT_TAP_ZONES,
   INITIAL_BOOKMARKS,
   INITIAL_BOOKS,
   INITIAL_HIGHLIGHTS,
   OPDS_SAMPLE_CATALOG,
   SAMPLE_TOC,
+  TAP_ZONE_LABELS,
+  TAP_ZONE_OPTIONS,
   resolveThemeColors,
   type BookmarkItem,
   type HighlightItem,
+  type HighlightStyle,
   type PageAnimation,
   type PageTexture,
   type PdfTool,
   type PreviewBook,
   type PreviewSettings,
   type ShelfStyle,
+  type TapZoneAction,
   type TextAlignMode,
   type TocItem,
 } from './previewData';
 import { extractLivePreviewSpec } from './liveSourceSync';
-import { ReaderViewport, type StrokeAnnotation } from './ReaderViewport';
+import { ReaderViewport, type SelectionAnchor, type StrokeAnnotation } from './ReaderViewport';
 
 type ShelfMode = 'All' | 'Recent' | 'Favorites' | 'OPDS' | 'Cloud' | 'Stats';
 type SidebarTab = 'toc' | 'bookmarks' | 'notes';
@@ -211,14 +219,33 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
   const [pdfZoom, setPdfZoom] = useState(0.95);
   const [pdfAutoCrop, setPdfAutoCrop] = useState(false);
   const [pdfReflow, setPdfReflow] = useState(false);
+  const [pdfArticleColIdx, setPdfArticleColIdx] = useState(0);
   const [pdfTool, setPdfTool] = useState<PdfTool>('select');
   const [pdfColor, setPdfColor] = useState('#eab308');
   const [annotations, setAnnotations] = useState<StrokeAnnotation[]>([]);
+  const [showZoneGuide, setShowZoneGuide] = useState(false);
 
-  // Bookmarks, highlights, selection bar
+  // Bookmarks, highlights, cursor-anchored selection popover + inline floating info bubble
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>(INITIAL_BOOKMARKS);
   const [highlights, setHighlights] = useState<HighlightItem[]>(INITIAL_HIGHLIGHTS);
-  const [selectedText, setSelectedText] = useState<string | null>(null);
+  const [selection, setSelection] = useState<SelectionAnchor | null>(null);
+  const [infoCard, setInfoCard] = useState<{
+    title: string;
+    body: string;
+    x: number;
+    yTop: number;
+    yBottom: number;
+    containerW: number;
+    containerH: number;
+    subject?: string;
+    showAiCfg?: boolean;
+  } | null>(null);
+  const [hlStyle, setHlStyle] = useState<HighlightStyle>('highlight');
+  const [noteDraftOpen, setNoteDraftOpen] = useState(false);
+  const [noteDraftText, setNoteDraftText] = useState('');
+  const [noteColor, setNoteColor] = useState<HighlightItem['color']>('yellow');
+  const [modalSubject, setModalSubject] = useState<string | null>(null);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
 
   // Auto-scroll, TTS, clock, toast
   const [autoScroll, setAutoScroll] = useState(false);
@@ -261,6 +288,65 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
     }, 4500);
     return () => window.clearInterval(t);
   }, [autoScroll, view, books, activeBookId]);
+
+  const dismissSelection = (clearBrowserRange = true) => {
+    setSelection(null);
+    setInfoCard(null);
+    setNoteDraftOpen(false);
+    setNoteDraftText('');
+    if (clearBrowserRange && typeof window !== 'undefined') {
+      try {
+        window.getSelection()?.removeAllRanges();
+      } catch {
+        // Ignore browser selection clear errors
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (view !== 'reader') {
+      setSelection(null);
+      setInfoCard(null);
+      setNoteDraftOpen(false);
+      setNoteDraftText('');
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (infoCard) {
+        e.preventDefault();
+        setInfoCard(null);
+        return;
+      }
+      if (noteDraftOpen) {
+        e.preventDefault();
+        setNoteDraftOpen(false);
+        return;
+      }
+      if (selection) {
+        e.preventDefault();
+        dismissSelection(true);
+        return;
+      }
+      if (activeModal) {
+        setActiveModal(null);
+        setModalSubject(null);
+        return;
+      }
+      if (aaOpen) {
+        setAaOpen(false);
+        return;
+      }
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') {
+        (e.target as HTMLElement).blur();
+        return;
+      }
+      setHudVisible((v) => !v);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [view, infoCard, noteDraftOpen, selection, activeModal, aaOpen]);
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
@@ -306,8 +392,9 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
     setCurrentPage(book.currentPage);
     setUndoJumpPage(null);
     setPdfReflow(false);
+    setPdfArticleColIdx(0);
     setPdfTool('select');
-    setSelectedText(null);
+    dismissSelection(true);
     setHudVisible(true);
     setView('reader');
     showToast(
@@ -324,6 +411,7 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
     if (recordUndo && clamped !== currentPage) {
       setUndoJumpPage(currentPage);
     }
+    dismissSelection(true);
     setCurrentPage(clamped);
     const pct = Math.round((clamped / Math.max(1, activeBook.totalPages)) * 100);
     setBooks((prev) =>
@@ -331,6 +419,102 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
         b.id === activeBook.id ? { ...b, currentPage: clamped, progress: pct } : b
       )
     );
+  };
+
+  const stepReader = (delta: number) => {
+    if (activeBook.format === 'PDF' && !pdfReflow && settings.pdfArticleCols >= 2) {
+      const nextCol = pdfArticleColIdx + delta;
+      if (nextCol >= 0 && nextCol < settings.pdfArticleCols) {
+        setPdfArticleColIdx(nextCol);
+        return;
+      }
+      if (delta > 0 && currentPage < activeBook.totalPages) {
+        setPdfArticleColIdx(0);
+        updateBookPage(currentPage + 1);
+        return;
+      }
+      if (delta < 0 && currentPage > 1) {
+        setPdfArticleColIdx(settings.pdfArticleCols - 1);
+        updateBookPage(currentPage - 1);
+        return;
+      }
+      return;
+    }
+    updateBookPage(currentPage + delta);
+  };
+
+  const dispatchTapZone = (zoneIdx: number) => {
+    if (selection || infoCard) {
+      dismissSelection(true);
+      return;
+    }
+    if (aaOpen) {
+      setAaOpen(false);
+      return;
+    }
+    const act = settings.tapZones?.[zoneIdx] ?? 'toggle_hud';
+    switch (act) {
+      case 'prev_page':
+        stepReader(-1);
+        break;
+      case 'next_page':
+        stepReader(1);
+        break;
+      case 'toggle_hud':
+        setHudVisible((v) => !v);
+        break;
+      case 'bookmark':
+        toggleBookmark();
+        break;
+      case 'toggle_night':
+        toggleDayNight();
+        break;
+      case 'toggle_tts':
+        setTtsActive((v) => !v);
+        setTtsPaused(false);
+        showToast(!ttsActive ? 'TTS read-aloud highlighting started' : 'TTS stopped');
+        break;
+      case 'open_toc':
+        setSidebarOpen((o) => !o);
+        setSidebarTab('toc');
+        break;
+      case 'open_aa':
+        setHudVisible(true);
+        setAaOpen(true);
+        break;
+      default:
+        break;
+    }
+  };
+
+  const openInlineInfoCard = (mode: 'dict' | 'translate' | 'ai', sel: SelectionAnchor) => {
+    const cleanWord = sel.text.split(/\s+/)[0]?.replace(/^[^a-zA-Z0-9'-]+|[^a-zA-Z0-9'-]+$/g, '') || sel.text;
+    const body =
+      mode === 'dict'
+        ? `Offline StarDict lookup preview for “${cleanWord}”. On Linux Mint this queries /usr/share/stardict/dic directly beside the word and falls back to GoldenDict or Wiktionary.`
+        : mode === 'translate'
+        ? `Inline translation preview for “${sel.text.slice(0, 64)}${sel.text.length > 64 ? '…' : ''}”. Displays right here beside your passage without opening a blocking dialog.`
+        : `Contextual explanation preview for “${sel.text.slice(0, 56)}${sel.text.length > 56 ? '…' : ''}”. Streams into this floating bubble from your configured StarDict, Ollama, Gemini, or OpenAI endpoint.`;
+    const title =
+      mode === 'dict'
+        ? `Dictionary · ${cleanWord}`
+        : mode === 'translate'
+        ? 'Translate (EN)'
+        : 'Ask AI';
+    setInfoCard({
+      title,
+      body,
+      x: sel.x,
+      yTop: sel.yTop,
+      yBottom: sel.yBottom,
+      containerW: sel.containerW,
+      containerH: sel.containerH,
+      subject: sel.text,
+      showAiCfg: mode === 'ai',
+    });
+    setSelection(null);
+    setNoteDraftOpen(false);
+    setNoteDraftText('');
   };
 
   const toggleBookmark = () => {
@@ -360,10 +544,11 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
     showToast(`Theme: ${nextTheme}`);
   };
 
-  const addHighlight = (color: HighlightItem['color']) => {
+  const addHighlight = (color: HighlightItem['color'], note?: string) => {
     const quote =
-      selectedText ||
+      selection?.text?.trim() ||
       `Selected passage on page ${currentPage} of "${activeBook.title}".`;
+    const cleanNote = note?.trim();
     setHighlights((prev) => [
       {
         id: `hl-${Date.now()}`,
@@ -371,11 +556,25 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
         page: currentPage,
         quote,
         color,
+        style: hlStyle,
+        note: cleanNote || undefined,
       },
       ...prev,
     ]);
-    setSelectedText(null);
-    showToast(`Saved ${color} highlight on page ${currentPage}`);
+    dismissSelection(true);
+    showToast('Highlight saved');
+  };
+
+  const copySelectionToClipboard = async () => {
+    const text = selection?.text?.trim();
+    if (!text) return;
+    try {
+      await navigator.clipboard?.writeText(text);
+    } catch {
+      // Fallback toast still confirms action in restricted iframe contexts
+    }
+    dismissSelection(true);
+    showToast('Copied to clipboard');
   };
 
   const toggleFavorite = (id: string) => {
@@ -700,6 +899,31 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
                 {!pdfReflow && (
                   <>
                     <span className="h-4 w-px bg-slate-400/50 mx-1" />
+                    <select
+                      value={settings.pdfArticleCols}
+                      onChange={(e) => {
+                        const cols = Number(e.target.value) as 0 | 2 | 3;
+                        setSettings((s) => ({ ...s, pdfArticleCols: cols }));
+                        setPdfArticleColIdx(0);
+                        showToast(
+                          cols >= 2
+                            ? `${cols}-Column Article Zoom — tap L/R to step columns`
+                            : 'Full Page PDF View'
+                        );
+                      }}
+                      aria-label="PDF article column zoom"
+                      className="px-2 py-1 rounded bg-white border border-slate-300 text-slate-800 cursor-pointer"
+                    >
+                      <option value={0}>Full Page</option>
+                      <option value={2}>2-Col Article</option>
+                      <option value={3}>3-Col Article</option>
+                    </select>
+                    {settings.pdfArticleCols >= 2 && (
+                      <span className="px-1.5 py-0.5 rounded bg-sky-700 text-white font-mono text-[10px] tabular-nums">
+                        {`Col ${pdfArticleColIdx + 1}/${settings.pdfArticleCols}`}
+                      </span>
+                    )}
+                    <span className="h-4 w-px bg-slate-400/50 mx-1" />
                     <button
                       type="button"
                       onClick={() => setPdfZoom((z) => Math.max(0.65, Number((z - 0.1).toFixed(2))))}
@@ -787,62 +1011,6 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
                   </button>
                 </div>
               )}
-            </div>
-          )}
-
-          {/* Selection / Highlight floating bar */}
-          {view === 'reader' && selectedText && (
-            <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 bg-slate-900 text-slate-100 text-xs shrink-0">
-              <Highlighter className="w-3.5 h-3.5 text-amber-300" />
-              <span className="max-w-[200px] truncate opacity-85">“{selectedText}”</span>
-              <button
-                type="button"
-                onClick={() => addHighlight('yellow')}
-                className="w-4 h-4 rounded-full bg-yellow-300 border border-white/40 cursor-pointer"
-                title="Yellow highlight"
-              />
-              <button
-                type="button"
-                onClick={() => addHighlight('green')}
-                className="w-4 h-4 rounded-full bg-emerald-400 border border-white/40 cursor-pointer"
-                title="Green highlight"
-              />
-              <button
-                type="button"
-                onClick={() => addHighlight('blue')}
-                className="w-4 h-4 rounded-full bg-sky-400 border border-white/40 cursor-pointer"
-                title="Blue highlight"
-              />
-              <button
-                type="button"
-                onClick={() => addHighlight('pink')}
-                className="w-4 h-4 rounded-full bg-pink-400 border border-white/40 cursor-pointer"
-                title="Pink highlight"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedText(null);
-                  showToast('Quote card PNG preview ready in real desktop app');
-                }}
-                className="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 cursor-pointer"
-              >
-                Quote Card
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveModal('ai')}
-                className="px-2 py-0.5 rounded bg-sky-700 hover:bg-sky-600 cursor-pointer"
-              >
-                Dictionary / AI
-              </button>
-              <button
-                type="button"
-                onClick={() => setSelectedText(null)}
-                className="ml-auto p-0.5 text-slate-400 hover:text-white cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
             </div>
           )}
 
@@ -1025,9 +1193,21 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
                                     </button>
                                     <button
                                       type="button"
-                                      onClick={() => removeBook(book.id)}
-                                      title="Remove"
-                                      className="p-1 rounded hover:bg-red-500/20 cursor-pointer"
+                                      onClick={() => {
+                                        if (confirmRemoveId === book.id) {
+                                          removeBook(book.id);
+                                          setConfirmRemoveId(null);
+                                        } else {
+                                          setConfirmRemoveId(book.id);
+                                          showToast(`Click again to remove “${book.title}”`);
+                                        }
+                                      }}
+                                      title={confirmRemoveId === book.id ? 'Click again to confirm remove' : 'Remove'}
+                                      className={`p-1 rounded cursor-pointer ${
+                                        confirmRemoveId === book.id
+                                          ? 'bg-red-600 text-white'
+                                          : 'hover:bg-red-500/20'
+                                      }`}
                                     >
                                       <Trash2 className="w-3.5 h-3.5" />
                                     </button>
@@ -1257,8 +1437,30 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
                                 className="w-full text-left p-2.5 rounded bg-white border border-slate-200 hover:border-sky-400 cursor-pointer"
                               >
                                 <div className="flex items-center gap-1.5 mb-1 text-[10px] font-mono text-slate-500">
+                                  <span
+                                    className="w-2 h-2 rounded-full shrink-0"
+                                    style={{
+                                      backgroundColor:
+                                        hl.color === 'yellow'
+                                          ? '#facc15'
+                                          : hl.color === 'green'
+                                          ? '#4ade80'
+                                          : hl.color === 'blue'
+                                          ? '#38bdf8'
+                                          : '#f472b6',
+                                    }}
+                                  />
                                   <StickyNote className="w-3 h-3" />
                                   <span>Page {hl.page}</span>
+                                  {hl.style && hl.style !== 'highlight' && (
+                                    <span className="ml-auto px-1 rounded bg-slate-100 text-slate-600">
+                                      {hl.style === 'underline'
+                                        ? 'U'
+                                        : hl.style === 'wavy'
+                                        ? '~'
+                                        : 'S'}
+                                    </span>
+                                  )}
                                 </div>
                                 <p className="text-xs text-slate-800 line-clamp-3">“{hl.quote}”</p>
                                 {hl.note && (
@@ -1273,32 +1475,351 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
                   </aside>
                 )}
 
-                <ReaderViewport
-                  book={activeBook}
-                  page={currentPage}
-                  settings={settings}
-                  pdfZoom={pdfZoom}
-                  pdfAutoCrop={pdfAutoCrop}
-                  pdfReflow={pdfReflow}
-                  pdfTool={pdfTool}
-                  pdfColor={pdfColor}
-                  annotations={annotations}
-                  onAddAnnotation={(ann) => setAnnotations((prev) => [...prev, ann])}
-                  searchQuery={findQuery}
-                  ttsActive={ttsActive && !ttsPaused}
-                  ttsSentenceIdx={ttsSentenceIdx}
-                  onPrevPage={() => updateBookPage(currentPage - 1)}
-                  onNextPage={() => updateBookPage(currentPage + 1)}
-                  onToggleHud={() => setHudVisible((v) => !v)}
-                  onInternalJump={(p) => {
-                    updateBookPage(p, true);
-                    showToast(`Jumped to page ${p} — tap ↩ Back to return`);
-                  }}
-                  onTextSelected={(txt) => setSelectedText(txt)}
-                  onToast={showToast}
-                  themesList={liveSpec.themes}
-                  fontsList={liveSpec.fonts}
-                />
+                <div className="relative flex-1 flex min-w-0 min-h-0">
+                  <ReaderViewport
+                    book={activeBook}
+                    page={currentPage}
+                    settings={settings}
+                    pdfZoom={pdfZoom}
+                    pdfAutoCrop={pdfAutoCrop}
+                    pdfReflow={pdfReflow}
+                    pdfTool={pdfTool}
+                    pdfColor={pdfColor}
+                    pdfArticleCols={settings.pdfArticleCols}
+                    pdfArticleColIdx={pdfArticleColIdx}
+                    annotations={annotations}
+                    onAddAnnotation={(ann) => setAnnotations((prev) => [...prev, ann])}
+                    searchQuery={findQuery}
+                    ttsActive={ttsActive && !ttsPaused}
+                    ttsSentenceIdx={ttsSentenceIdx}
+                    highlights={bookHighlights}
+                    hasSelection={Boolean(selection || infoCard)}
+                    onPrevPage={() => stepReader(-1)}
+                    onNextPage={() => stepReader(1)}
+                    onTapZone={dispatchTapZone}
+                    showZoneGuide={showZoneGuide}
+                    onToggleHud={() => {
+                      if (selection || infoCard) {
+                        dismissSelection(true);
+                        return;
+                      }
+                      if (aaOpen) {
+                        setAaOpen(false);
+                        return;
+                      }
+                      setHudVisible((v) => !v);
+                    }}
+                    onInternalJump={(p) => {
+                      updateBookPage(p, true);
+                      showToast(`Jumped to page ${p} — tap ↩ Back to return`);
+                    }}
+                    onTextSelected={(sel) => {
+                      if (!sel) {
+                        setSelection(null);
+                        setInfoCard(null);
+                      } else {
+                        setSelection(sel);
+                        setInfoCard(null);
+                      }
+                      setNoteDraftOpen(false);
+                      setNoteDraftText('');
+                    }}
+                    onToast={showToast}
+                    themesList={liveSpec.themes}
+                    fontsList={liveSpec.fonts}
+                  />
+
+                  {/* Android Moon+ Reader Cursor-Anchored Selection Popover (#moon-sel-popover live-synced) */}
+                  {selection && (() => {
+                    const popWidth = 352;
+                    const halfW = popWidth / 2 + 8;
+                    const clampedX = Math.max(
+                      halfW,
+                      Math.min(Math.max(halfW, selection.containerW - halfW), selection.x)
+                    );
+                    const arrowDx = Math.max(-152, Math.min(152, selection.x - clampedX));
+                    const flipBelow = selection.yTop < (noteDraftOpen ? 162 : 108);
+                    const anchorY = flipBelow ? selection.yBottom + 10 : selection.yTop - 10;
+
+                    return (
+                      <div
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onMouseUp={(e) => e.stopPropagation()}
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute z-30 select-none"
+                        style={{
+                          width: `${popWidth}px`,
+                          left: `${clampedX}px`,
+                          top: `${anchorY}px`,
+                          transform: flipBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
+                          backgroundColor: liveSpec.css.selPopoverBg,
+                          color: liveSpec.css.selPopoverFg,
+                          border: liveSpec.css.selPopoverBorder,
+                          borderRadius: liveSpec.css.selPopoverRadius,
+                          boxShadow: liveSpec.css.selPopoverShadow,
+                        }}
+                      >
+                        {/* Speech-bubble pointer arrow */}
+                        <div
+                          aria-hidden="true"
+                          className="w-2.5 h-2.5 rotate-45 pointer-events-none absolute"
+                          style={{
+                            left: `calc(50% + ${arrowDx}px - 5px)`,
+                            backgroundColor: liveSpec.css.selPopoverBg,
+                            ...(flipBelow
+                              ? { top: '-6px', borderLeft: liveSpec.css.selPopoverBorder, borderTop: liveSpec.css.selPopoverBorder }
+                              : { bottom: '-6px', borderRight: liveSpec.css.selPopoverBorder, borderBottom: liveSpec.css.selPopoverBorder }),
+                          }}
+                        />
+
+                        <div className="relative p-1.5 space-y-1">
+                          {/* Row 1: Color Dots + Style + Copy + Note + Speak */}
+                          <div className="flex items-center gap-1">
+                            <div className="flex items-center gap-1.5 pr-1">
+                              {(
+                                [
+                                  { id: 'yellow', hex: '#facc15', title: 'Yellow' },
+                                  { id: 'green', hex: '#4ade80', title: 'Green' },
+                                  { id: 'blue', hex: '#38bdf8', title: 'Blue' },
+                                  { id: 'pink', hex: '#f472b6', title: 'Pink' },
+                                ] as const
+                              ).map((dot) => (
+                                <button
+                                  key={dot.id}
+                                  type="button"
+                                  title={`${dot.title} ${hlStyle}`}
+                                  onClick={() => addHighlight(dot.id)}
+                                  className="w-4 h-4 rounded-full border border-white/60 hover:scale-110 transition-transform cursor-pointer shrink-0"
+                                  style={{ backgroundColor: dot.hex }}
+                                />
+                              ))}
+                            </div>
+
+                            <select
+                              value={hlStyle}
+                              onChange={(e) => setHlStyle(e.target.value as HighlightStyle)}
+                              aria-label="Highlight style"
+                              title="Style (Highlight / Underline / Wavy / Strike)"
+                              className="h-6 px-1 text-[10px] font-semibold rounded bg-white/10 border border-white/15 text-inherit cursor-pointer focus:outline-none"
+                            >
+                              <option value="highlight" className="text-slate-900">HL</option>
+                              <option value="underline" className="text-slate-900">U</option>
+                              <option value="wavy" className="text-slate-900">~</option>
+                              <option value="strike" className="text-slate-900">S</option>
+                            </select>
+
+                            <span className="h-4 w-px bg-white/15 mx-0.5 shrink-0" />
+
+                            <button
+                              type="button"
+                              onClick={copySelectionToClipboard}
+                              className="inline-flex items-center gap-1 px-1.5 py-1 text-[11px] rounded hover:bg-white/15 cursor-pointer whitespace-nowrap"
+                              title="Copy selection"
+                            >
+                              <Copy className="w-3 h-3" />
+                              Copy
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setNoteDraftOpen((v) => !v)}
+                              className={`inline-flex items-center gap-1 px-1.5 py-1 text-[11px] rounded cursor-pointer whitespace-nowrap ${
+                                noteDraftOpen ? 'bg-sky-500/40' : 'hover:bg-white/15'
+                              }`}
+                              title="Add note"
+                            >
+                              <StickyNote className="w-3 h-3" />
+                              Note
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTtsActive(true);
+                                setTtsPaused(false);
+                                dismissSelection(true);
+                                showToast('Reading selection aloud (TTS)');
+                              }}
+                              className="inline-flex items-center gap-1 px-1.5 py-1 text-[11px] rounded hover:bg-white/15 cursor-pointer whitespace-nowrap"
+                              title="Speak from selection"
+                            >
+                              <Volume2 className="w-3 h-3" />
+                              Speak
+                            </button>
+                          </div>
+
+                          {/* Row 2: Dict + Translate + Ask AI + Quote + Close */}
+                          <div className="flex items-center gap-1 pt-0.5 border-t border-white/10">
+                            <button
+                              type="button"
+                              onClick={() => openInlineInfoCard('dict', selection)}
+                              className="inline-flex items-center gap-1 px-1.5 py-1 text-[11px] rounded hover:bg-white/15 cursor-pointer whitespace-nowrap"
+                            >
+                              <BookOpen className="w-3 h-3" />
+                              Dict
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openInlineInfoCard('translate', selection)}
+                              className="inline-flex items-center gap-1 px-1.5 py-1 text-[11px] rounded hover:bg-white/15 cursor-pointer whitespace-nowrap"
+                            >
+                              <Languages className="w-3 h-3" />
+                              Translate
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openInlineInfoCard('ai', selection)}
+                              className="inline-flex items-center gap-1 px-1.5 py-1 text-[11px] rounded bg-sky-600/75 hover:bg-sky-600 cursor-pointer whitespace-nowrap"
+                            >
+                              <Sparkles className="w-3 h-3" />
+                              AI
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                dismissSelection(true);
+                                showToast('Quote card PNG ready in real desktop app');
+                              }}
+                              className="inline-flex items-center gap-1 px-1.5 py-1 text-[11px] rounded hover:bg-white/15 cursor-pointer whitespace-nowrap"
+                            >
+                              <Quote className="w-3 h-3" />
+                              Quote
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => dismissSelection(true)}
+                              className="ml-auto p-1 rounded opacity-75 hover:opacity-100 hover:bg-white/15 cursor-pointer"
+                              title="Dismiss (Esc)"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+
+                          {/* Optional Inline Note Editor */}
+                          {noteDraftOpen && (
+                            <div className="space-y-1.5 pt-1 border-t border-white/10">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[10px] opacity-70">Color:</span>
+                                {(
+                                  [
+                                    { id: 'yellow', hex: '#facc15' },
+                                    { id: 'green', hex: '#4ade80' },
+                                    { id: 'blue', hex: '#38bdf8' },
+                                    { id: 'pink', hex: '#f472b6' },
+                                  ] as const
+                                ).map((dot) => (
+                                  <button
+                                    key={dot.id}
+                                    type="button"
+                                    aria-label={`Note color ${dot.id}`}
+                                    onClick={() => setNoteColor(dot.id)}
+                                    className={`w-3.5 h-3.5 rounded-full cursor-pointer ${
+                                      noteColor === dot.id ? 'ring-2 ring-white scale-110' : 'opacity-70 hover:opacity-100'
+                                    }`}
+                                    style={{ backgroundColor: dot.hex }}
+                                  />
+                                ))}
+                              </div>
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  value={noteDraftText}
+                                  onChange={(e) => setNoteDraftText(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      addHighlight(noteColor, noteDraftText);
+                                    }
+                                  }}
+                                  placeholder="Write a quick margin note…"
+                                  className="flex-1 min-w-0 px-2 py-1 text-[11px] rounded bg-black/25 border border-white/20 text-white placeholder:text-white/50 focus:outline-none focus:border-sky-400"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => addHighlight(noteColor, noteDraftText)}
+                                  className="px-2 py-1 text-[11px] font-semibold rounded bg-amber-400 text-slate-900 hover:bg-amber-300 cursor-pointer shrink-0"
+                                >
+                                  Save
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Floating Inline Dict / Translate / AI Bubble (#moon-info-popover live-synced) */}
+                  {infoCard && (() => {
+                    const cardW = 304;
+                    const halfW = cardW / 2 + 10;
+                    const clampedX = Math.max(
+                      halfW,
+                      Math.min(Math.max(halfW, infoCard.containerW - halfW), infoCard.x)
+                    );
+                    const flipAbove = infoCard.yBottom > infoCard.containerH - 190;
+                    const anchorY = flipAbove ? infoCard.yTop - 10 : infoCard.yBottom + 10;
+                    const arrowDx = Math.max(-128, Math.min(128, infoCard.x - clampedX));
+                    return (
+                      <div
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onMouseUp={(e) => e.stopPropagation()}
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute z-30 select-text"
+                        style={{
+                          width: `${cardW}px`,
+                          left: `${clampedX}px`,
+                          top: `${anchorY}px`,
+                          transform: flipAbove ? 'translate(-50%, -100%)' : 'translate(-50%, 0)',
+                          backgroundColor: liveSpec.css.infoPopoverBg,
+                          color: liveSpec.css.infoPopoverFg,
+                          border: liveSpec.css.infoPopoverBorder,
+                          borderRadius: liveSpec.css.infoPopoverRadius,
+                          boxShadow: liveSpec.css.infoPopoverShadow,
+                        }}
+                      >
+                        <div
+                          aria-hidden="true"
+                          className="w-2.5 h-2.5 rotate-45 pointer-events-none absolute"
+                          style={{
+                            left: `calc(50% + ${arrowDx}px - 5px)`,
+                            backgroundColor: liveSpec.css.infoPopoverBg,
+                            ...(flipAbove
+                              ? { bottom: '-6px', borderRight: liveSpec.css.infoPopoverBorder, borderBottom: liveSpec.css.infoPopoverBorder }
+                              : { top: '-6px', borderLeft: liveSpec.css.infoPopoverBorder, borderTop: liveSpec.css.infoPopoverBorder }),
+                          }}
+                        />
+                        <div className="p-2.5 space-y-2 text-[11px]">
+                          <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-1.5">
+                            <span className="font-semibold truncate">{infoCard.title}</span>
+                            <button
+                              type="button"
+                              onClick={() => setInfoCard(null)}
+                              className="p-0.5 rounded opacity-75 hover:opacity-100 hover:bg-white/15 cursor-pointer shrink-0"
+                              title="Close (Esc)"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                          <p className="leading-relaxed opacity-90">{infoCard.body}</p>
+                          {infoCard.showAiCfg && (
+                            <div className="pt-0.5 flex justify-end">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setModalSubject(infoCard.subject ?? null);
+                                  setInfoCard(null);
+                                  setActiveModal('ai');
+                                }}
+                                className="px-2 py-1 rounded bg-white/12 hover:bg-white/20 font-medium cursor-pointer"
+                              >
+                                Configure AI APIs…
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
               </>
             )}
 
@@ -1546,30 +2067,67 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
                     />
                     Reading Ruler
                   </label>
-                  <label className="col-span-2 inline-flex items-center gap-1.5 pt-1 font-medium text-sky-900 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={settings.preferRichWeb}
-                      onChange={(e) => {
-                        const checked = e.target.checked;
-                        setSettings((s) => ({ ...s, preferRichWeb: checked }));
-                        showToast(
-                          checked
-                            ? 'Rich Web Mode (WebKit2GTK on-demand — higher RAM)'
-                            : 'Ultra-Low RAM Native Engine (Poppler / Pango + Cairo)'
-                        );
-                      }}
-                    />
-                    Rich Web Mode (WebKit2GTK, more RAM)
-                  </label>
+                </div>
+
+                {/* Customizable 9-Zone Tap Action Map */}
+                <div className="pt-2 border-t border-slate-200 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-700">9-Zone Tap Map</span>
+                    <div className="flex items-center gap-2">
+                      <label className="inline-flex items-center gap-1 text-[10px] text-slate-600 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={showZoneGuide}
+                          onChange={(e) => setShowZoneGuide(e.target.checked)}
+                        />
+                        Show grid
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSettings((s) => ({ ...s, tapZones: [...DEFAULT_TAP_ZONES] }));
+                          showToast('Tap zones reset to default');
+                        }}
+                        className="text-[10px] px-1.5 py-0.5 rounded border border-slate-300 text-slate-600 hover:bg-slate-100 cursor-pointer"
+                      >
+                        Reset
+                      </button>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {TAP_ZONE_LABELS.map((zoneLabel, idx) => (
+                      <div key={zoneLabel} className="space-y-0.5">
+                        <span className="block text-[9px] text-slate-500 truncate">{zoneLabel}</span>
+                        <select
+                          aria-label={`Tap zone ${zoneLabel}`}
+                          value={settings.tapZones[idx] ?? 'toggle_hud'}
+                          onChange={(e) => {
+                            const val = e.target.value as TapZoneAction;
+                            setSettings((s) => {
+                              const next = [...s.tapZones];
+                              next[idx] = val;
+                              return { ...s, tapZones: next };
+                            });
+                          }}
+                          className="w-full text-[10px] border border-slate-300 rounded px-1 py-0.5 bg-white cursor-pointer"
+                        >
+                          {TAP_ZONE_OPTIONS.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.short}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               </div>
             )}
 
-            {/* Floating Toast Pill (#moon-toast live-synced) */}
+            {/* Floating Toast Pill (#moon-toast live-synced, top-center overlay) */}
             {toastMsg && (
               <div
-                className="absolute bottom-3 left-1/2 -translate-x-1/2 z-40 pointer-events-none px-3.5 py-1.5 rounded-lg text-xs shadow-lg whitespace-nowrap"
+                className="absolute top-3.5 left-1/2 -translate-x-1/2 z-40 pointer-events-none px-3.5 py-1.5 rounded-lg text-xs shadow-lg whitespace-nowrap"
                 style={{
                   backgroundColor: liveSpec.css.toastBg,
                   color: liveSpec.css.toastFg,
@@ -1579,17 +2137,19 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
                 {toastMsg}
               </div>
             )}
-          </div>
 
-          {/* Moon+ Style Bottom Quick-Action Dock (#moon-bottom-dock live-synced) */}
-          {view === 'reader' && hudVisible && (
-            <div
-              className="border-t border-white/10 px-2.5 py-2 space-y-1.5 shrink-0 select-none"
-              style={{
-                backgroundColor: liveSpec.css.dockBg,
-                color: liveSpec.css.dockFg,
-              }}
-            >
+            {/* Moon+ Style Floating Bottom Quick-Action Dock (#moon-bottom-dock live-synced overlay) */}
+            {view === 'reader' && hudVisible && (
+              <div
+                className="absolute left-4 right-4 bottom-2.5 z-20 px-3 py-2 space-y-1.5 select-none"
+                style={{
+                  backgroundColor: liveSpec.css.dockBg,
+                  color: liveSpec.css.dockFg,
+                  border: liveSpec.css.dockBorder,
+                  borderRadius: liveSpec.css.dockRadius,
+                  boxShadow: liveSpec.css.dockShadow,
+                }}
+              >
               <div className="flex items-center gap-2">
                 {undoJumpPage !== null && (
                   <button
@@ -1760,7 +2320,11 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
                   <button
                     type="button"
                     onClick={() => updateBookPage(currentPage - 1)}
-                    className="p-1 rounded bg-[#293548] hover:bg-[#3b4b63] cursor-pointer"
+                    className="p-1 rounded hover:brightness-110 cursor-pointer"
+                    style={{
+                      backgroundColor: liveSpec.css.dockButtonBg,
+                      color: liveSpec.css.dockButtonFg,
+                    }}
                     title="Previous page"
                   >
                     <ChevronLeft className="w-3.5 h-3.5" />
@@ -1768,7 +2332,11 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
                   <button
                     type="button"
                     onClick={() => updateBookPage(currentPage + 1)}
-                    className="p-1 rounded bg-[#293548] hover:bg-[#3b4b63] cursor-pointer"
+                    className="p-1 rounded hover:brightness-110 cursor-pointer"
+                    style={{
+                      backgroundColor: liveSpec.css.dockButtonBg,
+                      color: liveSpec.css.dockButtonFg,
+                    }}
                     title="Next page"
                   >
                     <ChevronRight className="w-3.5 h-3.5" />
@@ -1776,7 +2344,8 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
                 </div>
               </div>
             </div>
-          )}
+            )}
+          </div>
 
           {/* Quiet Mini Status Bar (#moon-status-bar matching active reading theme!) */}
           {view === 'reader' && liveSpec.showStatusBar && (
@@ -1830,7 +2399,10 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
                   </span>
                   <button
                     type="button"
-                    onClick={() => setActiveModal(null)}
+                    onClick={() => {
+                      setActiveModal(null);
+                      setModalSubject(null);
+                    }}
                     className="p-0.5 hover:bg-white/15 rounded cursor-pointer"
                   >
                     <X className="w-4 h-4" />
@@ -1854,14 +2426,27 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
                     </p>
                   )}
                   {activeModal === 'ai' && (
-                    <p>
-                      Supports offline StarDict dictionaries plus optional user-supplied OpenAI, Gemini, or local Ollama endpoints stored safely in the Linux Mint keyring.
-                    </p>
+                    <div className="space-y-2.5">
+                      {modalSubject && (
+                        <div className="p-2.5 rounded bg-slate-100 border border-slate-200 text-slate-900">
+                          <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 mb-1">
+                            Selected text
+                          </div>
+                          <p className="font-medium line-clamp-3">“{modalSubject}”</p>
+                        </div>
+                      )}
+                      <p>
+                        Supports offline StarDict dictionaries plus optional user-supplied OpenAI, Gemini, or local Ollama endpoints stored safely in the Linux Mint keyring.
+                      </p>
+                    </div>
                   )}
                   <div className="flex justify-end pt-1">
                     <button
                       type="button"
-                      onClick={() => setActiveModal(null)}
+                      onClick={() => {
+                        setActiveModal(null);
+                        setModalSubject(null);
+                      }}
                       className="px-3 py-1.5 rounded bg-[#1f6f96] text-white font-semibold cursor-pointer"
                     >
                       Close

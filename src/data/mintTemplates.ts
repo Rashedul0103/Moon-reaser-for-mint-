@@ -5,7 +5,6 @@ import {
   RUST_FORMATS_RS,
   RUST_LIBRARY_RS,
   RUST_MAIN_RS,
-  RUST_RENDERER_RS,
   RUST_SYNC_RS,
   RUST_TOOLS_RS,
 } from './moonReaderRustSource';
@@ -55,8 +54,8 @@ export const MINT_TEMPLATES: MintTemplateInfo[] = [
   {
     id: 'moon-reader-rust',
     title: 'Mint Moon Reader (Rust — Pro Engine Edition)',
-    subtitle: 'Native Rust + GTK3 + WebKit2GTK + MuPDF v4.0 Pro Suite: embedded PDF annotations export, outlines, links & reflow, EPUB/DOCX/MOBI/CBZ, nested TOC, broad footnotes, page textures, custom status bar, Wi-Fi LAN transfer, WebDAV PROPFIND + Keyring, Android .po/.mrexpt/.mrpro sync, StarDict + Multi-API AI dictionary, quote cards, and interactive sentence TTS.',
-    stackLabel: 'Rust · GTK 3 · WebKit2GTK · MuPDF',
+    subtitle: 'Pure Native Rust + GTK3 + Poppler/Pango/Cairo v4.0 Pro Suite (zero WebKit): embedded PDF annotations export, outlines, links, multi-column article zoom & reflow, EPUB/DOCX/MOBI/CBZ, nested TOC, page textures, custom status bar, 9-zone tap map, Wi-Fi LAN transfer, WebDAV PROPFIND + Keyring, Android .po/.mrexpt/.mrpro sync, StarDict + Multi-API AI dictionary, quote cards, and interactive sentence TTS.',
+    stackLabel: 'Rust · GTK 3 · Poppler · Cairo',
     create: () => ({
       templateId: 'moon-reader-rust',
       metadata: {
@@ -67,15 +66,16 @@ export const MINT_TEMPLATES: MintTemplateInfo[] = [
         priority: 'optional',
         maintainerName: 'Linux Mint Developer',
         maintainerEmail: 'dev@example.org',
-        depends: 'libgtk-3-0, libpoppler-glib8t64 | libpoppler-glib8, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37, librsvg2-common, mupdf-tools, qpdf, sqlite3, libsecret-tools, unzip, poppler-utils, djvulibre-bin, p7zip-full, speech-dispatcher, curl, rclone',
+        depends: 'libgtk-3-0, libpoppler-glib8t64 | libpoppler-glib8, librsvg2-common, mupdf-tools, qpdf, sqlite3, libsecret-tools, unzip, poppler-utils, djvulibre-bin, p7zip-full, speech-dispatcher, curl, rclone',
         homepage: '',
-        shortDescription: 'Native Rust Moon+ Reader Pro v4 suite with MuPDF, DOCX, WebDAV PROPFIND & Android sync',
+        shortDescription: 'Pure native Rust Moon+ Reader Pro v4 suite with Poppler, Pango/Cairo, DOCX, WebDAV & Android sync',
         longDescription:
-          'Native compiled Rust + GTK3 + WebKit2GTK + MuPDF e-book suite for Linux Mint.\n' +
+          'Native compiled Rust + GTK3 + Poppler/Pango/Cairo e-book suite for Linux Mint (zero WebKit runtime).\n' +
           'Features full EPUB/DOCX/MOBI/DJVU/CHM/FB2/CBZ reading, nested TOC, broad footnotes, page textures, custom status bar,\n' +
-          'MuPDF PDF outlines, clickable links, text selection, reflow, embedded /Annot PDF export (ink, shapes, stamps, sticky notes),\n' +
+          'exact mid-line native reflow highlights, floating inline Dict/Translate/AI/Note cards, customizable 9-zone tap map,\n' +
+          'Poppler PDF outlines, clickable links, text selection, multi-column article zoom, reflow, embedded /Annot PDF export,\n' +
           'WebDAV PROPFIND + Keyring, Wi-Fi LAN upload server, Android .po/.mrexpt/.mrpro sync, StarDict + Multi-API AI dictionary,\n' +
-          'visual PNG quote cards, exact DOM reflow anchors, and interactive sentence-highlighted TTS with regex rules.',
+          'visual PNG quote cards, and interactive sentence-highlighted TTS with regex rules.',
       },
       desktop: {
         enabled: true,
@@ -115,12 +115,6 @@ export const MINT_TEMPLATES: MintTemplateInfo[] = [
           path: 'usr/src/mint-moon-reader-rs/src/formats.rs',
           executable: false,
           content: RUST_FORMATS_RS,
-        },
-        {
-          id: 'rust-renderer',
-          path: 'usr/src/mint-moon-reader-rs/src/renderer.rs',
-          executable: false,
-          content: RUST_RENDERER_RS,
         },
         {
           id: 'rust-library',

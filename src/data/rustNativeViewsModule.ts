@@ -82,11 +82,12 @@ struct ReflowInner {
     search_term: String,
     tts_sentence: String,
     drag_start: Option<(f64, f64)>,
+    drag_cur: Option<(f64, f64)>,
     pressed_xy: Option<(f64, f64)>,
     dragging: bool,
     on_metrics: Option<Box<dyn Fn(usize, usize, usize)>>,
-    on_center_tap: Option<Box<dyn Fn()>>,
-    on_selection: Option<Box<dyn Fn(String, i32, i32)>>,
+    on_tap_zone: Option<Box<dyn Fn(usize)>>,
+    on_selection: Option<Box<dyn Fn(String, i32, i32, (f64, f64))>>,
     on_next_chap: Option<Box<dyn Fn()>>,
     on_prev_chap: Option<Box<dyn Fn()>>,
 }
@@ -95,6 +96,65 @@ struct ReflowInner {
 pub struct NativeReflowView {
     pub widget: gtk::DrawingArea,
     inner: Rc<RefCell<ReflowInner>>,
+}
+
+fn snap_byte_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn x_to_byte_offset(pango_ctx: &pango::Context, desc: &FontDescription, text: &str, local_x: f64) -> usize {
+    if text.is_empty() { return 0; }
+    if local_x <= 0.0 { return 0; }
+    let layout = Layout::new(pango_ctx);
+    layout.set_font_description(Some(desc));
+    layout.set_text(text);
+    let total_w = layout.pixel_size().0 as f64;
+    if local_x >= total_w { return text.len(); }
+    let (_, idx, trailing) = layout.xy_to_index((local_x * pango::SCALE as f64).round() as i32, 0);
+    let mut b = snap_byte_boundary(text, idx.max(0) as usize);
+    for _ in 0..trailing.max(0) {
+        if let Some(ch) = text[b..].chars().next() {
+            b += ch.len_utf8();
+        }
+    }
+    snap_byte_boundary(text, b)
+}
+
+fn byte_span_to_x(pango_ctx: &pango::Context, desc: &FontDescription, text: &str, s_b: usize, e_b: usize) -> (f64, f64) {
+    let layout = Layout::new(pango_ctx);
+    layout.set_font_description(Some(desc));
+    layout.set_text(text);
+    let a = snap_byte_boundary(text, s_b);
+    let b = snap_byte_boundary(text, e_b).max(a);
+    let p0 = layout.index_to_pos(a as i32);
+    let p1 = layout.index_to_pos(b as i32);
+    let x0 = p0.x() as f64 / pango::SCALE as f64;
+    let x1 = if b >= text.len() {
+        layout.pixel_size().0 as f64
+    } else {
+        (p1.x() as f64 / pango::SCALE as f64).max(x0 + 4.0)
+    };
+    (x0, x1.max(x0 + 4.0))
+}
+
+fn line_font_desc(font_family: &str, font_size: i32, kind: BlockKind) -> FontDescription {
+    let mut desc = FontDescription::from_string(&format!("{} {}", font_family, match kind {
+        BlockKind::H1 => font_size + 10,
+        BlockKind::H2 => font_size + 6,
+        BlockKind::H3 => font_size + 3,
+        _ => font_size,
+    }));
+    if matches!(kind, BlockKind::H1 | BlockKind::H2 | BlockKind::H3) {
+        desc.set_weight(pango::Weight::Bold);
+    }
+    if kind == BlockKind::Quote {
+        desc.set_style(pango::Style::Italic);
+    }
+    desc
 }
 
 fn parse_hex_rgb(hex: &str) -> (f64, f64, f64) {
@@ -300,10 +360,11 @@ impl NativeReflowView {
             search_term: String::new(),
             tts_sentence: String::new(),
             drag_start: None,
+            drag_cur: None,
             pressed_xy: None,
             dragging: false,
             on_metrics: None,
-            on_center_tap: None,
+            on_tap_zone: None,
             on_selection: None,
             on_next_chap: None,
             on_prev_chap: None,
@@ -329,6 +390,10 @@ impl NativeReflowView {
             area.connect_button_press_event(move |da, ev| {
                 da.grab_focus();
                 if ev.button() == 1 {
+                    if ev.event_type() == gdk::EventType::DoubleButtonPress {
+                        v.handle_double_click(da, ev);
+                        return glib::Propagation::Stop;
+                    }
                     let mut s = v.inner.borrow_mut();
                     s.pressed_xy = Some(ev.position());
                     s.drag_start = Some(ev.position());
@@ -350,6 +415,10 @@ impl NativeReflowView {
                     if (x - p0.0).hypot(y - p0.1) > 10.0 {
                         s.dragging = true;
                     }
+                    if s.dragging {
+                        s.drag_cur = Some((x, y));
+                        da.queue_draw();
+                    }
                 }
                 glib::Propagation::Stop
             });
@@ -367,14 +436,14 @@ impl NativeReflowView {
     pub fn set_callbacks(
         &self,
         on_metrics: Box<dyn Fn(usize, usize, usize)>,
-        on_center_tap: Box<dyn Fn()>,
-        on_selection: Box<dyn Fn(String, i32, i32)>,
+        on_tap_zone: Box<dyn Fn(usize)>,
+        on_selection: Box<dyn Fn(String, i32, i32, (f64, f64))>,
         on_next_chap: Box<dyn Fn()>,
         on_prev_chap: Box<dyn Fn()>,
     ) {
         let mut s = self.inner.borrow_mut();
         s.on_metrics = Some(on_metrics);
-        s.on_center_tap = Some(on_center_tap);
+        s.on_tap_zone = Some(on_tap_zone);
         s.on_selection = Some(on_selection);
         s.on_next_chap = Some(on_next_chap);
         s.on_prev_chap = Some(on_prev_chap);
@@ -681,7 +750,7 @@ impl NativeReflowView {
         if !cur_lines.is_empty() || pages.is_empty() {
             pages.push(PageSlice { lines: cur_lines, first_char, last_char });
         }
-        s.total_scroll_h = y + 40.0;
+        s.total_scroll_h = y + 108.0;
         s.pages = pages;
         s.current_page = s.current_page.min(s.pages.len().saturating_sub(1));
     }
@@ -694,46 +763,142 @@ impl NativeReflowView {
         for ln in &page.lines {
             let py = ln.y + y_shift;
             if py < -60.0 || py > s.area.allocated_height() as f64 + 60.0 { continue; }
-            let mut desc = FontDescription::from_string(&format!("{} {}", s.font_family, match ln.kind {
-                BlockKind::H1 => s.font_size + 10,
-                BlockKind::H2 => s.font_size + 6,
-                BlockKind::H3 => s.font_size + 3,
-                _ => s.font_size,
-            }));
-            if matches!(ln.kind, BlockKind::H1 | BlockKind::H2 | BlockKind::H3) {
-                desc.set_weight(pango::Weight::Bold);
-            }
+            let desc = line_font_desc(&s.font_family, s.font_size, ln.kind);
             if ln.kind == BlockKind::Quote {
-                desc.set_style(pango::Style::Italic);
                 cr.set_source_rgba(fr, fg, fb, 0.35);
                 cr.rectangle(origin_x + 4.0, py + 2.0, 3.0, ln.height - 4.0);
-                let _ = cr.fill();
-            }
-
-            // Highlight / Search / TTS background tint
-            let overlaps_hl = s.highlights.iter().any(|h| h.chapter == s.chapter_idx && (h.end_char.max(0) as usize) > ln.char_start && (h.start_char.max(0) as usize) < ln.char_end);
-            if overlaps_hl {
-                cr.set_source_rgba(0.99, 0.87, 0.27, 0.36);
-                cr.rectangle(origin_x + ln.x - 2.0, py, col_w - ln.x + 4.0, ln.height - 2.0);
-                let _ = cr.fill();
-            } else if !q_lo.is_empty() && ln.text.to_ascii_lowercase().contains(&q_lo) {
-                cr.set_source_rgba(0.98, 0.80, 0.08, 0.45);
-                cr.rectangle(origin_x + ln.x - 2.0, py, col_w - ln.x + 4.0, ln.height - 2.0);
-                let _ = cr.fill();
-            } else if !tts.is_empty() && tts.contains(ln.text.trim()) && ln.text.trim().len() > 8 {
-                cr.set_source_rgba(0.22, 0.74, 0.97, 0.28);
-                cr.rectangle(origin_x + ln.x - 2.0, py, col_w - ln.x + 4.0, ln.height - 2.0);
                 let _ = cr.fill();
             }
 
             let layout = Layout::new(pango_ctx);
             layout.set_font_description(Some(&desc));
             layout.set_text(&ln.text);
-            let _ = ln.is_drop_cap;
+            let txt_w = (layout.pixel_size().0 as f64).max(16.0).min((col_w - ln.x).max(16.0));
+
+            let span_x_for = |ls_raw: usize, le_raw: usize| -> (f64, f64) {
+                let ls = snap_byte_boundary(&ln.text, ls_raw);
+                let le = snap_byte_boundary(&ln.text, le_raw).max(ls);
+                if ln.is_drop_cap && !ln.text.is_empty() {
+                    if let Some(first_ch) = ln.text.chars().next() {
+                        let fc_len = first_ch.len_utf8();
+                        let mut dc_desc = desc.clone();
+                        dc_desc.set_size(((s.font_size + 12) * pango::SCALE).max(12 * pango::SCALE));
+                        dc_desc.set_weight(pango::Weight::Bold);
+                        let dc_layout = Layout::new(pango_ctx);
+                        dc_layout.set_font_description(Some(&dc_desc));
+                        dc_layout.set_text(&first_ch.to_string());
+                        let dc_w = dc_layout.pixel_size().0 as f64;
+                        let rest = &ln.text[fc_len..];
+                        let x0 = if ls < fc_len {
+                            0.0
+                        } else {
+                            dc_w + 4.0 + byte_span_to_x(pango_ctx, &desc, rest, ls - fc_len, ls - fc_len).0
+                        };
+                        let x1 = if le <= fc_len {
+                            dc_w
+                        } else {
+                            dc_w + 4.0 + byte_span_to_x(pango_ctx, &desc, rest, le - fc_len, le - fc_len).1
+                        };
+                        return (origin_x + ln.x + x0, origin_x + ln.x + x1.max(x0 + 4.0));
+                    }
+                }
+                let (x0, x1) = byte_span_to_x(pango_ctx, &desc, &ln.text, ls, le);
+                (origin_x + ln.x + x0, origin_x + ln.x + x1)
+            };
+
+            // Render ALL overlapping highlights with exact mid-line byte-offset spans
+            let mut drew_hl = false;
+            for h in s.highlights.iter().filter(|h| h.chapter == s.chapter_idx && (h.end_char.max(0) as usize) > ln.char_start && (h.start_char.max(0) as usize) < ln.char_end) {
+                drew_hl = true;
+                let ls = (h.start_char.max(0) as usize).saturating_sub(ln.char_start).min(ln.text.len());
+                let le = (h.end_char.max(0) as usize).saturating_sub(ln.char_start).min(ln.text.len());
+                let (hx0, hx1) = span_x_for(ls, le);
+                let hw = (hx1 - hx0).max(4.0).min((origin_x + col_w - hx0).max(4.0));
+                let end_x = hx0 + hw;
+                let (hr, hg, hb, ha) = match h.color.as_str() {
+                    "green" => (0.29, 0.87, 0.50, 0.36),
+                    "blue" => (0.22, 0.74, 0.97, 0.36),
+                    "pink" => (0.96, 0.45, 0.71, 0.36),
+                    "purple" => (0.75, 0.52, 0.99, 0.36),
+                    _ => (0.99, 0.87, 0.27, 0.40),
+                };
+                match h.style.as_str() {
+                    "underline" => {
+                        cr.set_source_rgba(hr, hg, hb, 0.92);
+                        cr.set_line_width(2.0);
+                        cr.move_to(hx0, py + ln.height - 3.0);
+                        cr.line_to(end_x, py + ln.height - 3.0);
+                        let _ = cr.stroke();
+                    }
+                    "wavy" => {
+                        cr.set_source_rgba(hr, hg, hb, 0.92);
+                        cr.set_line_width(1.6);
+                        let wy = py + ln.height - 3.0;
+                        let mut wx = hx0;
+                        cr.move_to(wx, wy);
+                        let mut up = true;
+                        while wx < end_x {
+                            wx = (wx + 4.0).min(end_x);
+                            cr.line_to(wx, if up { wy - 2.0 } else { wy + 1.5 });
+                            up = !up;
+                        }
+                        let _ = cr.stroke();
+                    }
+                    "strike" => {
+                        cr.set_source_rgba(hr, hg, hb, 0.92);
+                        cr.set_line_width(2.0);
+                        cr.move_to(hx0, py + ln.height * 0.52);
+                        cr.line_to(end_x, py + ln.height * 0.52);
+                        let _ = cr.stroke();
+                    }
+                    _ => {
+                        cr.set_source_rgba(hr, hg, hb, ha);
+                        cr.rectangle(hx0 - 1.0, py, hw + 2.0, ln.height - 2.0);
+                        let _ = cr.fill();
+                    }
+                }
+            }
+            if !q_lo.is_empty() {
+                let ln_lo = ln.text.to_ascii_lowercase();
+                let mut search_from = 0usize;
+                while let Some(rel) = ln_lo[search_from..].find(&q_lo) {
+                    let s_b = search_from + rel;
+                    let e_b = (s_b + q_lo.len()).min(ln.text.len());
+                    let (sx0, sx1) = span_x_for(s_b, e_b);
+                    cr.set_source_rgba(0.98, 0.80, 0.08, 0.45);
+                    cr.rectangle(sx0 - 1.0, py, (sx1 - sx0).max(4.0) + 2.0, ln.height - 2.0);
+                    let _ = cr.fill();
+                    search_from = e_b.max(s_b + 1);
+                }
+            } else if !drew_hl && !tts.is_empty() && tts.contains(ln.text.trim()) && ln.text.trim().len() > 8 {
+                cr.set_source_rgba(0.22, 0.74, 0.97, 0.28);
+                cr.rectangle(origin_x + ln.x - 2.0, py, txt_w + 4.0, ln.height - 2.0);
+                let _ = cr.fill();
+            }
+
             let _ = ln.block_idx;
             cr.set_source_rgba(fr, fg, fb, s.anim_alpha);
-            cr.move_to(origin_x + ln.x + s.anim_offset, py);
-            pangocairo::functions::show_layout(cr, &layout);
+            if ln.is_drop_cap && !ln.text.is_empty() {
+                let mut chars = ln.text.chars();
+                if let Some(first_ch) = chars.next() {
+                    let rest: String = chars.collect();
+                    let mut dc_desc = desc.clone();
+                    dc_desc.set_size(((s.font_size + 12) * pango::SCALE).max(12 * pango::SCALE));
+                    dc_desc.set_weight(pango::Weight::Bold);
+                    let dc_layout = Layout::new(pango_ctx);
+                    dc_layout.set_font_description(Some(&dc_desc));
+                    dc_layout.set_text(&first_ch.to_string());
+                    let dc_w = dc_layout.pixel_size().0 as f64;
+                    cr.move_to(origin_x + ln.x + s.anim_offset, py - 8.0);
+                    pangocairo::functions::show_layout(cr, &dc_layout);
+                    layout.set_text(&rest);
+                    cr.move_to(origin_x + ln.x + dc_w + 4.0 + s.anim_offset, py);
+                    pangocairo::functions::show_layout(cr, &layout);
+                }
+            } else {
+                cr.move_to(origin_x + ln.x + s.anim_offset, py);
+                pangocairo::functions::show_layout(cr, &layout);
+            }
         }
     }
 
@@ -787,6 +952,60 @@ impl NativeReflowView {
             }
         }
 
+        // Live Moon+ translucent exact mid-line selection highlight band while dragging
+        if s.dragging {
+            if let (Some((x0, y0)), Some((x1, y1))) = (s.drag_start, s.drag_cur) {
+                let y_shift = if s.paginated { 0.0 } else { -s.scroll_y };
+                let (pg_idx, col_ox, _col_w) = if s.paginated && s.dual_page {
+                    let cw = ((vw - margin * 3.0) * 0.5).max(160.0);
+                    if x0 >= vw * 0.5 {
+                        (s.current_page + 1, vw * 0.5 + margin * 0.5, cw)
+                    } else {
+                        (s.current_page, margin, cw)
+                    }
+                } else {
+                    let cw = (vw - margin * 2.0).max(180.0).min(880.0);
+                    (if s.paginated { s.current_page } else { 0 }, (vw - cw) * 0.5, cw)
+                };
+                if let Some(pg) = s.pages.get(pg_idx) {
+                    let find_line_idx = |yy: f64| -> Option<usize> {
+                        pg.lines.iter().position(|ln| {
+                            let ly = ln.y + y_shift;
+                            yy >= ly - 6.0 && yy <= ly + ln.height + 6.0
+                        }).or_else(|| {
+                            pg.lines.iter().enumerate().min_by(|(_, a), (_, b)| {
+                                ((a.y + y_shift + a.height * 0.5) - yy).abs()
+                                    .partial_cmp(&((b.y + y_shift + b.height * 0.5) - yy).abs())
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            }).map(|(i, _)| i)
+                        })
+                    };
+                    if let (Some(i_a), Some(i_b)) = (find_line_idx(y0), find_line_idx(y1)) {
+                        let ((li_s, sx), (li_e, ex)) = if i_a < i_b || (i_a == i_b && x0 <= x1) {
+                            ((i_a, x0), (i_b, x1))
+                        } else {
+                            ((i_b, x1), (i_a, x0))
+                        };
+                        cr.set_source_rgba(0.14, 0.56, 0.92, 0.24);
+                        for li in li_s..=li_e {
+                            let ln = &pg.lines[li];
+                            let ly = ln.y + y_shift;
+                            let desc = line_font_desc(&s.font_family, s.font_size, ln.kind);
+                            let b0 = if li == li_s { x_to_byte_offset(&pango_ctx, &desc, &ln.text, sx - (col_ox + ln.x)) } else { 0 };
+                            let b1 = if li == li_e { x_to_byte_offset(&pango_ctx, &desc, &ln.text, ex - (col_ox + ln.x)) } else { ln.text.len() };
+                            let (bx0, bx1) = byte_span_to_x(&pango_ctx, &desc, &ln.text, b0.min(b1), b0.max(b1));
+                            cr.rectangle(col_ox + ln.x + bx0, ly - 1.0, (bx1 - bx0).max(4.0), ln.height + 2.0);
+                            let _ = cr.fill();
+                        }
+                        cr.set_source_rgba(0.08, 0.48, 0.85, 0.9);
+                        cr.rectangle(x0 - 1.5, y0 - 8.0, 3.0, 22.0);
+                        cr.rectangle(x1 - 1.5, y1 - 8.0, 3.0, 22.0);
+                        let _ = cr.fill();
+                    }
+                }
+            }
+        }
+
         if s.reading_ruler {
             if let Some(ry) = s.ruler_y {
                 cr.set_source_rgba(0.0, 0.0, 0.0, 0.34);
@@ -808,6 +1027,58 @@ impl NativeReflowView {
         }
     }
 
+    fn handle_double_click(&self, da: &gtk::DrawingArea, ev: &gdk::EventButton) {
+        let vw = da.allocated_width().max(1) as f64;
+        let (x, y) = ev.position();
+        let sel_payload = {
+            let s = self.inner.borrow();
+            let margin = (s.margin_px as f64).min(vw * 0.22);
+            let (pg_idx, col_ox, col_w) = if s.paginated && s.dual_page {
+                let cw = ((vw - margin * 3.0) * 0.5).max(160.0);
+                if x >= vw * 0.5 { (s.current_page + 1, vw * 0.5 + margin * 0.5, cw) }
+                else { (s.current_page, margin, cw) }
+            } else {
+                let cw = (vw - margin * 2.0).max(180.0).min(880.0);
+                (if s.paginated { s.current_page } else { 0 }, (vw - cw) * 0.5, cw)
+            };
+            let y_shift = if s.paginated { 0.0 } else { -s.scroll_y };
+            let mut out = None;
+            if let Some(pg) = s.pages.get(pg_idx) {
+                if let Some(ln) = pg.lines.iter().find(|ln| {
+                    let ly = ln.y + y_shift;
+                    y >= ly - 4.0 && y <= ly + ln.height + 4.0
+                }) {
+                    let ratio = ((x - (col_ox + ln.x)) / (col_w - ln.x).max(40.0)).clamp(0.0, 0.99);
+                    let chars: Vec<char> = ln.text.chars().collect();
+                    if !chars.is_empty() {
+                        let idx = (ratio * chars.len() as f64).floor() as usize;
+                        let mut a = idx.min(chars.len() - 1);
+                        let mut b = a;
+                        while a > 0 && (chars[a - 1].is_alphanumeric() || chars[a - 1] == '\'' || chars[a - 1] == '-') { a -= 1; }
+                        while b + 1 < chars.len() && (chars[b + 1].is_alphanumeric() || chars[b + 1] == '\'' || chars[b + 1] == '-') { b += 1; }
+                        let raw_word: String = chars[a..=b].iter().collect();
+                        let word = raw_word.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+                        if !word.is_empty() {
+                            let b_start = ln.text.char_indices().nth(a).map(|(i, _)| i).unwrap_or(0);
+                            let b_end = ln.text.char_indices().nth(b + 1).map(|(i, _)| i).unwrap_or(ln.text.len());
+                            let c0 = ln.char_start + b_start;
+                            let c1 = ln.char_start + b_end;
+                            let anchor = (x.clamp(24.0, (vw - 24.0).max(24.0)), (ln.y + y_shift).max(16.0));
+                            out = Some((word, c0 as i32, c1 as i32, anchor));
+                        }
+                    }
+                }
+            }
+            out
+        };
+        if let Some((txt, a, b, anchor)) = sel_payload {
+            if let Some(cb) = self.inner.borrow_mut().on_selection.take() {
+                cb(txt, a, b, anchor);
+                self.inner.borrow_mut().on_selection = Some(cb);
+            }
+        }
+    }
+
     fn handle_scroll(&self, _da: &gtk::DrawingArea, ev: &gdk::EventScroll) {
         let dy = match ev.direction() {
             gdk::ScrollDirection::Up => -1.0,
@@ -816,64 +1087,102 @@ impl NativeReflowView {
             _ => 0.0,
         };
         if dy == 0.0 { return; }
-        self.step_page(if dy > 0.0 { 1 } else { -1 });
+        let paginated = self.inner.borrow().paginated;
+        if paginated {
+            self.step_page(if dy > 0.0 { 1 } else { -1 });
+        } else {
+            self.scroll_step(dy * 72.0);
+        }
     }
 
     fn handle_release(&self, da: &gtk::DrawingArea, ev: &gdk::EventButton) {
         if ev.button() != 1 { return; }
         let vw = da.allocated_width().max(1) as f64;
+        let vh = da.allocated_height().max(1) as f64;
         let (x, y) = ev.position();
+        let pango_ctx = da.pango_context();
         let mut sel_payload = None;
-        let mut tap_dir = 0;
-        let mut tap_center = false;
+        let mut tap_zone_idx: Option<usize> = None;
         {
             let mut s = self.inner.borrow_mut();
             let was_drag = s.dragging;
             let p0 = s.drag_start.take();
+            s.drag_cur = None;
             s.pressed_xy = None;
             s.dragging = false;
             if was_drag {
-                if let Some((_x0, y0)) = p0 {
-                    let lo = y0.min(y) - 8.0;
-                    let hi = y0.max(y) + 8.0;
+                da.queue_draw();
+                if let Some((x0, y0)) = p0 {
                     let y_shift = if s.paginated { 0.0 } else { -s.scroll_y };
-                    let pg_idx = if s.paginated { s.current_page } else { 0 };
+                    let margin = (s.margin_px as f64).min(vw * 0.22);
+                    let (pg_idx, col_ox) = if s.paginated && s.dual_page {
+                        if x0 >= vw * 0.5 { (s.current_page + 1, vw * 0.5 + margin * 0.5) }
+                        else { (s.current_page, margin) }
+                    } else {
+                        let cw = (vw - margin * 2.0).max(180.0).min(880.0);
+                        (if s.paginated { s.current_page } else { 0 }, (vw - cw) * 0.5)
+                    };
                     if let Some(pg) = s.pages.get(pg_idx) {
-                        let mut parts = Vec::new();
-                        let mut c_lo = i32::MAX;
-                        let mut c_hi = 0i32;
-                        for ln in &pg.lines {
-                            let ly = ln.y + y_shift;
-                            if ly + ln.height >= lo && ly <= hi {
-                                parts.push(ln.text.trim().to_string());
-                                c_lo = c_lo.min(ln.char_start as i32);
-                                c_hi = c_hi.max(ln.char_end as i32);
+                        let find_line_idx = |yy: f64| -> Option<usize> {
+                            pg.lines.iter().position(|ln| {
+                                let ly = ln.y + y_shift;
+                                yy >= ly - 6.0 && yy <= ly + ln.height + 6.0
+                            }).or_else(|| {
+                                pg.lines.iter().enumerate().min_by(|(_, a), (_, b)| {
+                                    ((a.y + y_shift + a.height * 0.5) - yy).abs()
+                                        .partial_cmp(&((b.y + y_shift + b.height * 0.5) - yy).abs())
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                }).map(|(i, _)| i)
+                            })
+                        };
+                        if let (Some(i_a), Some(i_b)) = (find_line_idx(y0), find_line_idx(y)) {
+                            let ((li_s, sx), (li_e, ex)) = if i_a < i_b || (i_a == i_b && x0 <= x) {
+                                ((i_a, x0), (i_b, x))
+                            } else {
+                                ((i_b, x), (i_a, x0))
+                            };
+                            let mut parts = Vec::new();
+                            let mut c_lo = i32::MAX;
+                            let mut c_hi = 0i32;
+                            for li in li_s..=li_e {
+                                let ln = &pg.lines[li];
+                                let desc = line_font_desc(&s.font_family, s.font_size, ln.kind);
+                                let b0 = if li == li_s { x_to_byte_offset(&pango_ctx, &desc, &ln.text, sx - (col_ox + ln.x)) } else { 0 };
+                                let b1 = if li == li_e { x_to_byte_offset(&pango_ctx, &desc, &ln.text, ex - (col_ox + ln.x)) } else { ln.text.len() };
+                                let sb = snap_byte_boundary(&ln.text, b0.min(b1));
+                                let eb = snap_byte_boundary(&ln.text, b0.max(b1));
+                                if eb > sb {
+                                    let seg = ln.text[sb..eb].trim();
+                                    if !seg.is_empty() {
+                                        parts.push(seg.to_string());
+                                        c_lo = c_lo.min((ln.char_start + sb) as i32);
+                                        c_hi = c_hi.max((ln.char_start + eb) as i32);
+                                    }
+                                }
                             }
-                        }
-                        let txt = parts.join(" ");
-                        if !txt.is_empty() && c_lo != i32::MAX {
-                            sel_payload = Some((txt, c_lo, c_hi));
+                            let txt = parts.join(" ");
+                            if !txt.is_empty() && c_lo != i32::MAX && c_hi > c_lo {
+                                let anchor = (((x0 + x) * 0.5).clamp(24.0, (vw - 24.0).max(24.0)), y0.min(y).max(16.0));
+                                sel_payload = Some((txt, c_lo, c_hi, anchor));
+                            }
                         }
                     }
                 }
             } else {
-                let ratio = x / vw;
-                if ratio < 0.25 { tap_dir = -1; }
-                else if ratio > 0.75 { tap_dir = 1; }
-                else { tap_center = true; }
+                let col = ((x / vw) * 3.0).floor().clamp(0.0, 2.0) as usize;
+                let row = ((y / vh) * 3.0).floor().clamp(0.0, 2.0) as usize;
+                tap_zone_idx = Some(row * 3 + col);
             }
         }
-        if let Some((txt, a, b)) = sel_payload {
+        if let Some((txt, a, b, anchor)) = sel_payload {
             if let Some(cb) = self.inner.borrow_mut().on_selection.take() {
-                cb(txt, a, b);
+                cb(txt, a, b, anchor);
                 self.inner.borrow_mut().on_selection = Some(cb);
             }
-        } else if tap_dir != 0 {
-            self.step_page(tap_dir);
-        } else if tap_center {
-            if let Some(cb) = self.inner.borrow_mut().on_center_tap.take() {
-                cb();
-                self.inner.borrow_mut().on_center_tap = Some(cb);
+        } else if let Some(zone) = tap_zone_idx {
+            if let Some(cb) = self.inner.borrow_mut().on_tap_zone.take() {
+                cb(zone);
+                self.inner.borrow_mut().on_tap_zone = Some(cb);
             }
         }
     }
@@ -916,7 +1225,7 @@ struct ImgInner {
     brightness: i32,
     blue_light: i32,
     loading: bool,
-    on_center_tap: Option<Box<dyn Fn()>>,
+    on_tap_zone: Option<Box<dyn Fn(usize)>>,
     on_step: Option<Box<dyn Fn(i32)>>,
 }
 
@@ -957,7 +1266,7 @@ impl NativeImageView {
             brightness: 100,
             blue_light: 0,
             loading: false,
-            on_center_tap: None,
+            on_tap_zone: None,
             on_step: None,
         }));
 
@@ -996,20 +1305,15 @@ impl NativeImageView {
             let v = view.clone();
             area.connect_button_press_event(move |da, ev| {
                 if ev.button() != 1 { return glib::Propagation::Stop; }
-                let ratio = ev.position().0 / da.allocated_width().max(1) as f64;
-                if ratio < 0.25 {
-                    if let Some(cb) = v.inner.borrow_mut().on_step.take() {
-                        cb(-1);
-                        v.inner.borrow_mut().on_step = Some(cb);
-                    }
-                } else if ratio > 0.75 {
-                    if let Some(cb) = v.inner.borrow_mut().on_step.take() {
-                        cb(1);
-                        v.inner.borrow_mut().on_step = Some(cb);
-                    }
-                } else if let Some(cb) = v.inner.borrow_mut().on_center_tap.take() {
-                    cb();
-                    v.inner.borrow_mut().on_center_tap = Some(cb);
+                let vw = da.allocated_width().max(1) as f64;
+                let vh = da.allocated_height().max(1) as f64;
+                let (x, y) = ev.position();
+                let col = ((x / vw) * 3.0).floor().clamp(0.0, 2.0) as usize;
+                let row = ((y / vh) * 3.0).floor().clamp(0.0, 2.0) as usize;
+                let zone = row * 3 + col;
+                if let Some(cb) = v.inner.borrow_mut().on_tap_zone.take() {
+                    cb(zone);
+                    v.inner.borrow_mut().on_tap_zone = Some(cb);
                 }
                 glib::Propagation::Stop
             });
@@ -1017,9 +1321,9 @@ impl NativeImageView {
         view
     }
 
-    pub fn set_callbacks(&self, on_center_tap: Box<dyn Fn()>, on_step: Box<dyn Fn(i32)>) {
+    pub fn set_callbacks(&self, on_tap_zone: Box<dyn Fn(usize)>, on_step: Box<dyn Fn(i32)>) {
         let mut s = self.inner.borrow_mut();
-        s.on_center_tap = Some(on_center_tap);
+        s.on_tap_zone = Some(on_tap_zone);
         s.on_step = Some(on_step);
     }
 

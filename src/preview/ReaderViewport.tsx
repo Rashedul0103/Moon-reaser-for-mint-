@@ -3,13 +3,24 @@ import {
   FONT_OPTIONS,
   PDF_PAGES,
   REFLOW_PAGES,
+  TAP_ZONE_OPTIONS,
   getTextureBackgroundImage,
   resolveThemeColors,
+  type HighlightItem,
   type PdfTool,
   type PreviewBook,
   type PreviewSettings,
   type PreviewTheme,
 } from './previewData';
+
+export interface SelectionAnchor {
+  text: string;
+  x: number; // midpoint X relative to overlay container
+  yTop: number; // top Y relative to overlay container
+  yBottom: number; // bottom Y relative to overlay container
+  containerW: number;
+  containerH: number;
+}
 
 export interface StrokeAnnotation {
   id: string;
@@ -29,6 +40,8 @@ interface ReaderViewportProps {
   pdfReflow: boolean;
   pdfTool: PdfTool;
   pdfColor: string;
+  pdfArticleCols?: 0 | 2 | 3;
+  pdfArticleColIdx?: number;
   annotations: StrokeAnnotation[];
   onAddAnnotation: (ann: StrokeAnnotation) => void;
   searchQuery: string;
@@ -37,11 +50,85 @@ interface ReaderViewportProps {
   onPrevPage: () => void;
   onNextPage: () => void;
   onToggleHud: () => void;
+  onTapZone?: (zone: number) => void;
+  showZoneGuide?: boolean;
   onInternalJump: (targetPage: number) => void;
-  onTextSelected: (text: string) => void;
+  onTextSelected: (sel: SelectionAnchor | null) => void;
   onToast: (msg: string) => void;
+  highlights?: HighlightItem[];
+  hasSelection?: boolean;
   themesList?: PreviewTheme[];
   fontsList?: Array<{ id: string; label: string; css: string }>;
+}
+
+const HL_BG: Record<HighlightItem['color'], string> = {
+  yellow: 'rgba(250, 204, 21, 0.42)',
+  green: 'rgba(74, 222, 128, 0.36)',
+  blue: 'rgba(56, 189, 248, 0.36)',
+  pink: 'rgba(244, 114, 182, 0.36)',
+};
+const HL_LINE: Record<HighlightItem['color'], string> = {
+  yellow: '#eab308',
+  green: '#16a34a',
+  blue: '#0284c7',
+  pink: '#db2777',
+};
+
+function renderAnnotatedText(
+  text: string,
+  query: string,
+  pageHighlights: HighlightItem[]
+): React.ReactNode {
+  // Apply saved highlights first as clean non-overlapping spans, then search term highlight inside plain segments
+  if (pageHighlights.length === 0) {
+    return highlightMatches(text, query);
+  }
+  const lower = text.toLowerCase();
+  const ranges: Array<{ start: number; end: number; hl: HighlightItem }> = [];
+  for (const hl of pageHighlights) {
+    const q = hl.quote.trim().toLowerCase();
+    if (q.length < 2) continue;
+    const idx = lower.indexOf(q);
+    if (idx !== -1) {
+      ranges.push({ start: idx, end: idx + q.length, hl });
+    }
+  }
+  if (ranges.length === 0) {
+    return highlightMatches(text, query);
+  }
+  ranges.sort((a, b) => a.start - b.start);
+  const out: React.ReactNode[] = [];
+  let cursor = 0;
+  for (let i = 0; i < ranges.length; i++) {
+    const { start, end, hl } = ranges[i];
+    if (start < cursor) continue;
+    if (start > cursor) {
+      out.push(<React.Fragment key={`t-${cursor}`}>{highlightMatches(text.slice(cursor, start), query)}</React.Fragment>);
+    }
+    const styleKind = hl.style ?? 'highlight';
+    const segStyle: React.CSSProperties =
+      styleKind === 'underline'
+        ? { textDecoration: `underline 2px ${HL_LINE[hl.color]}`, textUnderlineOffset: '3px' }
+        : styleKind === 'wavy'
+        ? { textDecoration: `underline wavy 1.5px ${HL_LINE[hl.color]}`, textUnderlineOffset: '3px' }
+        : styleKind === 'strike'
+        ? { textDecoration: `line-through 2px ${HL_LINE[hl.color]}` }
+        : { backgroundColor: HL_BG[hl.color], borderRadius: '3px', padding: '0 1px' };
+    out.push(
+      <mark
+        key={`hl-${hl.id}-${start}`}
+        style={segStyle}
+        className={styleKind === 'highlight' ? 'text-inherit' : 'text-inherit bg-transparent'}
+      >
+        {highlightMatches(text.slice(start, end), query)}
+      </mark>
+    );
+    cursor = end;
+  }
+  if (cursor < text.length) {
+    out.push(<React.Fragment key={`t-end`}>{highlightMatches(text.slice(cursor), query)}</React.Fragment>);
+  }
+  return out;
 }
 
 function highlightMatches(text: string, query: string): React.ReactNode {
@@ -138,6 +225,8 @@ export const ReaderViewport: React.FC<ReaderViewportProps> = ({
   pdfReflow,
   pdfTool,
   pdfColor,
+  pdfArticleCols = 0,
+  pdfArticleColIdx = 0,
   annotations,
   onAddAnnotation,
   searchQuery,
@@ -146,9 +235,13 @@ export const ReaderViewport: React.FC<ReaderViewportProps> = ({
   onPrevPage,
   onNextPage,
   onToggleHud,
+  onTapZone,
+  showZoneGuide = false,
   onInternalJump,
   onTextSelected,
   onToast,
+  highlights = [],
+  hasSelection = false,
   themesList,
   fontsList,
 }) => {
@@ -156,12 +249,15 @@ export const ReaderViewport: React.FC<ReaderViewportProps> = ({
   const availableFonts = fontsList && fontsList.length > 0 ? fontsList : FONT_OPTIONS;
   const fontObj = availableFonts.find((f) => f.id === settings.fontFamily) ?? availableFonts[0];
   const textureBg = getTextureBackgroundImage(settings.bgTexture, settings.textureOpacity);
+  const pageHighlights = highlights.filter((h) => h.page === page);
   const [rulerY, setRulerY] = useState(210);
   const [transitionKey, setTransitionKey] = useState(page);
   const [animClass, setAnimClass] = useState('');
   const [draftPoints, setDraftPoints] = useState<Array<{ x: number; y: number }>>([]);
   const drawingRef = useRef(false);
+  const justSelectedRef = useRef(false);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const scrollWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (page === transitionKey) return;
@@ -185,17 +281,89 @@ export const ReaderViewport: React.FC<ReaderViewportProps> = ({
     setTransitionKey(page);
   }, [page, settings.animation, transitionKey]);
 
+  const emitBrowserSelection = () => {
+    const sel = window.getSelection();
+    const txt = sel?.toString().trim() ?? '';
+    const host = scrollWrapRef.current;
+    if (!txt || !sel || sel.rangeCount === 0 || !host) {
+      return false;
+    }
+    const rng = sel.getRangeAt(0);
+    const r = rng.getBoundingClientRect();
+    const hostR = host.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) return false;
+    justSelectedRef.current = true;
+    onTextSelected({
+      text: txt,
+      x: r.left - hostR.left + r.width / 2,
+      yTop: r.top - hostR.top,
+      yBottom: r.bottom - hostR.top,
+      containerW: hostR.width,
+      containerH: hostR.height,
+    });
+    return true;
+  };
+
+  const startedInViewportRef = useRef(false);
+
+  useEffect(() => {
+    const onDocMouseDown = (e: MouseEvent) => {
+      const host = scrollWrapRef.current;
+      startedInViewportRef.current = Boolean(host && e.target instanceof Node && host.contains(e.target));
+    };
+    const onDocMouseUp = () => {
+      if (!startedInViewportRef.current) return;
+      startedInViewportRef.current = false;
+      if (book.format === 'PDF' && !pdfReflow && pdfTool !== 'select') return;
+      const host = scrollWrapRef.current;
+      if (!host) return;
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0 || !sel.toString().trim()) return;
+      if (!host.contains(sel.getRangeAt(0).commonAncestorContainer)) return;
+      emitBrowserSelection();
+    };
+    document.addEventListener('mousedown', onDocMouseDown);
+    document.addEventListener('mouseup', onDocMouseUp);
+    return () => {
+      document.removeEventListener('mousedown', onDocMouseDown);
+      document.removeEventListener('mouseup', onDocMouseUp);
+    };
+  });
+
+  const handleViewportMouseUp = () => {
+    if (book.format === 'PDF' && !pdfReflow && pdfTool !== 'select') return;
+    window.setTimeout(() => {
+      emitBrowserSelection();
+    }, 0);
+  };
+
   const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (book.format === 'PDF' && !pdfReflow && pdfTool !== 'select') return;
-    const sel = window.getSelection()?.toString().trim();
-    if (sel) {
-      onTextSelected(sel);
+    if (justSelectedRef.current) {
+      justSelectedRef.current = false;
       return;
     }
+    const sel = window.getSelection()?.toString().trim();
+    if (sel) {
+      emitBrowserSelection();
+      return;
+    }
+    if (hasSelection) {
+      onTextSelected(null);
+      return;
+    }
+    onTextSelected(null);
     const target = e.target as HTMLElement;
     if (target.closest('button, a, mark[data-interactive]')) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const relY = (e.clientY - rect.top) / Math.max(1, rect.height);
+    if (onTapZone) {
+      const col = Math.min(2, Math.max(0, Math.floor(relX * 3)));
+      const row = Math.min(2, Math.max(0, Math.floor(relY * 3)));
+      onTapZone(row * 3 + col);
+      return;
+    }
     if (relX < 0.22) onPrevPage();
     else if (relX > 0.78) onNextPage();
     else onToggleHud();
@@ -358,6 +526,25 @@ export const ReaderViewport: React.FC<ReaderViewportProps> = ({
       ? `rgba(255, 166, 48, ${Math.min(0.42, (settings.blueLightFilter / 60) * 0.36)})`
       : 'transparent';
 
+  const zoneGuideOverlay = showZoneGuide ? (
+    <div className="pointer-events-none absolute inset-0 z-10 grid grid-cols-3 grid-rows-3">
+      {Array.from({ length: 9 }).map((_, idx) => {
+        const actId = settings.tapZones?.[idx] ?? 'toggle_hud';
+        const short = TAP_ZONE_OPTIONS.find((o) => o.id === actId)?.short ?? 'Off';
+        return (
+          <div
+            key={idx}
+            className="border border-dashed border-sky-500/45 bg-sky-500/[0.04] flex items-center justify-center"
+          >
+            <span className="px-2 py-0.5 rounded bg-slate-900/75 text-sky-100 font-mono text-[10px] tracking-wide">
+              {short}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  ) : null;
+
   // MODE 1: NATIVE IMAGE VIEW (CBZ)
   if (book.format === 'CBZ') {
     return (
@@ -372,8 +559,9 @@ export const ReaderViewport: React.FC<ReaderViewportProps> = ({
         >
           <CbzComicPanel page={Math.min(4, Math.max(1, page))} title={book.title} />
         </div>
+        {zoneGuideOverlay}
         {settings.blueLightFilter > 0 && (
-          <div className="pointer-events-none fixed inset-0" style={{ backgroundColor: blueLightOverlay }} />
+          <div className="pointer-events-none absolute inset-0" style={{ backgroundColor: blueLightOverlay }} />
         )}
       </div>
     );
@@ -391,23 +579,27 @@ export const ReaderViewport: React.FC<ReaderViewportProps> = ({
 
     return (
       <div
+        ref={scrollWrapRef}
         onClick={handleViewportClick}
+        onMouseUp={handleViewportMouseUp}
+        onDoubleClick={handleViewportMouseUp}
         onMouseMove={(e) => {
           if (settings.readingRuler) {
             const r = e.currentTarget.getBoundingClientRect();
-            setRulerY(e.clientY - r.top);
+            setRulerY(e.clientY - r.top + e.currentTarget.scrollTop);
           }
         }}
-        className="relative flex-1 overflow-auto flex justify-center py-6 px-4"
+        className="relative flex-1 overflow-auto flex justify-center pt-6 pb-28 px-4"
         style={{
           backgroundColor: theme.isNight ? '#0f172a' : '#cfd6de',
           filter: brightnessFilter,
         }}
       >
         <div
-          className={`relative shadow-2xl border border-black/15 transition-all duration-150 shrink-0 ${animClass}`}
+          className={`relative shadow-2xl border border-black/15 transition-all duration-150 shrink-0 overflow-hidden ${animClass}`}
           style={{
-            width: `${Math.round((pdfAutoCrop ? 620 : 680) * pdfZoom)}px`,
+            width: pdfArticleCols >= 2 ? '100%' : `${Math.round((pdfAutoCrop ? 620 : 680) * pdfZoom)}px`,
+            maxWidth: pdfArticleCols >= 2 ? '680px' : undefined,
             minHeight: `${Math.round(800 * pdfZoom)}px`,
             backgroundColor: theme.isNight ? theme.bg : '#ffffff',
             color: theme.isNight ? theme.fg : '#1e293b',
@@ -424,7 +616,11 @@ export const ReaderViewport: React.FC<ReaderViewportProps> = ({
             }}
           >
             <span>{book.title.toUpperCase()}</span>
-            <span>{pdfPage.section}</span>
+            <span>
+              {pdfArticleCols >= 2
+                ? `${pdfPage.section} · COL ${Math.min(pdfArticleCols, pdfArticleColIdx + 1)}/${pdfArticleCols}`
+                : pdfPage.section}
+            </span>
           </div>
 
           <h2
@@ -438,19 +634,53 @@ export const ReaderViewport: React.FC<ReaderViewportProps> = ({
             {highlightMatches(pdfPage.title, searchQuery)}
           </h2>
 
-          <div
-            className="space-y-4"
-            style={{
-              fontSize: `${Math.round(13.5 * pdfZoom)}px`,
-              lineHeight: 1.65,
-              fontFamily: 'Georgia, "Liberation Serif", serif',
-              textAlign: 'justify',
-            }}
-          >
-            {pdfPage.paragraphs.map((p, i) => (
-              <p key={i}>{highlightMatches(p, searchQuery)}</p>
-            ))}
-          </div>
+          {pdfArticleCols >= 2 ? (
+            <div className="overflow-hidden w-full">
+              <div
+                className="grid transition-transform duration-200 ease-out"
+                style={{
+                  gridTemplateColumns: `repeat(${pdfArticleCols}, minmax(0, 1fr))`,
+                  width: `${pdfArticleCols * 100}%`,
+                  transform: `translateX(-${(Math.min(pdfArticleCols - 1, Math.max(0, pdfArticleColIdx)) / pdfArticleCols) * 100}%)`,
+                  fontSize: `${Math.round(15.5 * pdfZoom)}px`,
+                  lineHeight: 1.72,
+                  fontFamily: 'Georgia, "Liberation Serif", serif',
+                  textAlign: 'justify',
+                }}
+              >
+                {Array.from({ length: pdfArticleCols }).map((_, ci) => {
+                  const sourceText =
+                    pdfPage.paragraphs[ci % pdfPage.paragraphs.length] +
+                    (ci === pdfArticleCols - 1 && pdfPage.callout ? ` ${pdfPage.callout.body}` : '');
+                  return (
+                    <div key={ci} className="space-y-4 px-2">
+                      <div className="text-[10px] font-mono uppercase tracking-widest opacity-55 border-b border-current/15 pb-1">
+                        {`Article Column ${ci + 1} of ${pdfArticleCols}`}
+                      </div>
+                      <p>{renderAnnotatedText(sourceText, searchQuery, pageHighlights)}</p>
+                      <p className="opacity-90">
+                        {renderAnnotatedText(pdfPage.paragraphs[(ci + 1) % pdfPage.paragraphs.length], searchQuery, pageHighlights)}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            <div
+              className="space-y-4"
+              style={{
+                fontSize: `${Math.round(13.5 * pdfZoom)}px`,
+                lineHeight: 1.65,
+                fontFamily: 'Georgia, "Liberation Serif", serif',
+                textAlign: 'justify',
+              }}
+            >
+              {pdfPage.paragraphs.map((p, i) => (
+                <p key={i}>{renderAnnotatedText(p, searchQuery, pageHighlights)}</p>
+              ))}
+            </div>
+          )}
 
           {pdfPage.callout && (
             <div
@@ -536,7 +766,7 @@ export const ReaderViewport: React.FC<ReaderViewportProps> = ({
             className="absolute bottom-4 left-10 right-10 flex items-center justify-between opacity-55 font-mono"
             style={{ fontSize: `${Math.max(9, Math.round(10 * pdfZoom))}px` }}
           >
-            <span>{settings.preferRichWeb ? 'WebKit2GTK fallback' : 'Poppler-GLib + Cairo'}</span>
+            <span>Poppler-GLib + Cairo</span>
             <span className="tabular-nums">{`Page ${pdfPage.page} of ${PDF_PAGES.length}`}</span>
           </div>
 
@@ -562,9 +792,10 @@ export const ReaderViewport: React.FC<ReaderViewportProps> = ({
           )}
         </div>
 
+        {zoneGuideOverlay}
         {settings.readingRuler && (
           <div
-            className="pointer-events-none fixed left-0 right-0 h-14 border-y border-sky-500/50 bg-sky-400/10"
+            className="pointer-events-none absolute left-0 right-0 h-14 border-y border-sky-500/50 bg-sky-400/10"
             style={{ top: Math.max(0, rulerY - 28) }}
           />
         )}
@@ -621,7 +852,7 @@ export const ReaderViewport: React.FC<ReaderViewportProps> = ({
                   {firstLetter}
                 </span>
               )}
-              {highlightMatches(restText, searchQuery)}
+              {renderAnnotatedText(restText, searchQuery, pageHighlights)}
             </p>
           );
         })}
@@ -630,62 +861,75 @@ export const ReaderViewport: React.FC<ReaderViewportProps> = ({
   );
 
   return (
-    <div
-      onClick={handleViewportClick}
-      onMouseMove={(e) => {
-        if (settings.readingRuler) {
-          const r = e.currentTarget.getBoundingClientRect();
-          setRulerY(e.clientY - r.top);
-        }
-      }}
-      className="relative flex-1 overflow-auto transition-colors duration-150"
-      style={{
-        backgroundColor: theme.bg,
-        color: theme.fg,
-        backgroundImage: textureBg,
-      }}
-    >
+    <div className="relative flex-1 flex min-w-0 min-h-0 overflow-hidden" style={{ filter: brightnessFilter }}>
       <div
-        className={`mx-auto transition-all duration-150 ${animClass} ${settings.paginated ? 'min-h-full flex items-start' : ''}`}
+        ref={scrollWrapRef}
+        onClick={handleViewportClick}
+        onMouseUp={handleViewportMouseUp}
+        onDoubleClick={handleViewportMouseUp}
+        onMouseMove={(e) => {
+          if (settings.readingRuler) {
+            const r = e.currentTarget.getBoundingClientRect();
+            setRulerY(e.clientY - r.top + e.currentTarget.scrollTop);
+          }
+        }}
+        className="relative flex-1 overflow-auto transition-colors duration-150"
         style={{
-          maxWidth: settings.dualPageSpread && settings.paginated ? '1060px' : '760px',
-          padding: `40px ${settings.marginX}px 56px`,
+          backgroundColor: theme.bg,
+          color: theme.fg,
+          backgroundImage: textureBg,
         }}
       >
-        {settings.paginated ? (
-          <div
-            className={`w-full ${spreadRight ? 'grid grid-cols-1 md:grid-cols-2 gap-12 relative' : ''}`}
-          >
-            {renderReflowSheet(current, `p-${pageIdx}`, true)}
-            {spreadRight && (
-              <>
+        <div
+          className={`mx-auto transition-all duration-150 ${animClass} ${settings.paginated ? 'min-h-full flex items-start' : ''}`}
+          style={{
+            maxWidth: settings.dualPageSpread && settings.paginated ? '1060px' : '760px',
+            padding: `40px ${settings.marginX}px 112px`,
+          }}
+        >
+          {settings.paginated ? (
+            <div
+              className={`w-full ${spreadRight ? 'grid grid-cols-1 md:grid-cols-2 gap-12 relative' : ''}`}
+            >
+              {renderReflowSheet(current, `p-${pageIdx}`, true)}
+              {spreadRight && (
+                <>
+                  <div
+                    className="hidden md:block absolute top-0 bottom-0 left-1/2 -translate-x-1/2 w-px opacity-20"
+                    style={{ backgroundColor: theme.fg }}
+                  />
+                  {renderReflowSheet(spreadRight, `p-${pageIdx}-r`, false)}
+                </>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-12">
+              {reflowBookPages.map((sheet, idx) => (
                 <div
-                  className="hidden md:block absolute top-0 bottom-0 left-1/2 -translate-x-1/2 w-px opacity-20"
-                  style={{ backgroundColor: theme.fg }}
-                />
-                {renderReflowSheet(spreadRight, `p-${pageIdx}-r`, false)}
-              </>
-            )}
-          </div>
-        ) : (
-          <div className="space-y-12">
-            {reflowBookPages.map((sheet, idx) => (
-              <div
-                key={idx}
-                className="pb-10 border-b last:border-b-0"
-                style={{ borderColor: theme.isNight ? 'rgba(255,255,255,0.12)' : 'rgba(15,23,42,0.12)' }}
-              >
-                {renderReflowSheet(sheet, `scroll-${idx}`, idx === pageIdx)}
-              </div>
-            ))}
-          </div>
+                  key={idx}
+                  className="pb-10 border-b last:border-b-0"
+                  style={{ borderColor: theme.isNight ? 'rgba(255,255,255,0.12)' : 'rgba(15,23,42,0.12)' }}
+                >
+                  {renderReflowSheet(sheet, `scroll-${idx}`, idx === pageIdx)}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {settings.readingRuler && (
+          <div
+            className="pointer-events-none absolute left-0 right-0 h-14 border-y border-sky-500/45 bg-sky-400/10"
+            style={{ top: Math.max(0, rulerY - 28) }}
+          />
         )}
       </div>
 
-      {settings.readingRuler && (
+      {zoneGuideOverlay}
+      {settings.blueLightFilter > 0 && (
         <div
-          className="pointer-events-none absolute left-0 right-0 h-14 border-y border-sky-500/45 bg-sky-400/10"
-          style={{ top: Math.max(0, rulerY - 28) }}
+          className="pointer-events-none absolute inset-0"
+          style={{ backgroundColor: blueLightOverlay }}
         />
       )}
     </div>

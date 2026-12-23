@@ -2,7 +2,7 @@ export const RUST_CARGO_TOML = `[package]
 name = "mint-moon-reader-rs"
 version = "4.0.0"
 edition = "2021"
-description = "Moon+ Reader Pro desktop suite for Linux Mint: WebKit2GTK CSS, MuPDF PDF annotations/reflow, DOCX, WebDAV PROPFIND, Android .po/.mrexpt/.mrpro sync, Wi-Fi transfer, StarDict & Multi-API AI Dictionary"
+description = "Pure native Moon+ Reader Pro desktop suite for Linux Mint (zero WebKit): GTK3 + Poppler/Pango/Cairo, PDF annotations/reflow, multi-column zoom, DOCX, WebDAV PROPFIND, Android .po/.mrexpt/.mrpro sync, Wi-Fi transfer, StarDict & Multi-API AI Dictionary"
 
 [dependencies]
 gtk = "0.18"
@@ -12,7 +12,6 @@ gio = "0.18"
 glib = "0.18"
 pango = "0.18"
 pangocairo = "0.18"
-webkit2gtk = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
@@ -106,6 +105,17 @@ impl Default for PdfShape {
     }
 }
 
+pub fn default_tap_zones() -> Vec<String> {
+    vec![
+        "prev_page", "toggle_hud", "next_page",
+        "prev_page", "toggle_hud", "next_page",
+        "prev_page", "open_aa",    "next_page",
+    ]
+    .into_iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReaderSettings {
@@ -143,7 +153,7 @@ pub struct ReaderSettings {
     pub reading_ruler: bool,
     pub pdf_reflow: bool,
     pub pdf_auto_crop: bool,
-    pub prefer_rich_web: bool,
+    pub pdf_article_cols: i32,
     pub auto_scroll_speed: i32,
     pub tts_rate: i32,
     pub tts_pitch: i32,
@@ -161,6 +171,7 @@ pub struct ReaderSettings {
     pub translate_lang: String,
     pub active_ai_provider_id: String,
     pub ai_providers: Vec<AiProviderConfig>,
+    pub tap_zones: Vec<String>,
 }
 
 impl Default for ReaderSettings {
@@ -200,7 +211,7 @@ impl Default for ReaderSettings {
             reading_ruler: false,
             pdf_reflow: false,
             pdf_auto_crop: false,
-            prefer_rich_web: false,
+            pdf_article_cols: 0,
             auto_scroll_speed: 3,
             tts_rate: 0,
             tts_pitch: 0,
@@ -218,6 +229,7 @@ impl Default for ReaderSettings {
             translate_lang: "en".to_string(),
             active_ai_provider_id: "ollama-local".to_string(),
             ai_providers: vec![AiProviderConfig::default()],
+            tap_zones: default_tap_zones(),
         }
     }
 }

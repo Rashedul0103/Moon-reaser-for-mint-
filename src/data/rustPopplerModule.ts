@@ -629,6 +629,8 @@ struct PdfInner {
     pending_zoom_timer: Option<glib::SourceId>,
     paginated: bool,
     auto_crop: bool,
+    article_cols: i32,
+    article_col_idx: i32,
     bg_hex: String,
     fg_hex: String,
     dark_invert: bool,
@@ -651,8 +653,9 @@ struct PdfInner {
     metrics_timer: Option<glib::SourceId>,
     on_opened: Option<Box<dyn Fn(Result<(usize, String, String, Vec<TocEntry>), String>)>>,
     on_metrics: Option<Box<dyn Fn(usize, usize)>>,
-    on_selection: Option<Box<dyn Fn(usize, String, (f64, f64, f64, f64))>>,
-    on_center_tap: Option<Box<dyn Fn()>>,
+    last_sel_anchor: Option<(f64, f64)>,
+    on_selection: Option<Box<dyn Fn(usize, String, (f64, f64, f64, f64), (f64, f64))>>,
+    on_tap_zone: Option<Box<dyn Fn(usize)>>,
     on_open_uri: Option<Box<dyn Fn(String)>>,
     on_ink_add: Option<Box<dyn Fn(InkStroke)>>,
     on_shape_add: Option<Box<dyn Fn(PdfShape)>>,
@@ -744,6 +747,8 @@ impl NativePdfView {
             pending_zoom_timer: None,
             paginated: false,
             auto_crop: false,
+            article_cols: 0,
+            article_col_idx: 0,
             bg_hex: "#f4ecd8".to_string(),
             fg_hex: "#3b2f21".to_string(),
             dark_invert: false,
@@ -766,8 +771,9 @@ impl NativePdfView {
             metrics_timer: None,
             on_opened: None,
             on_metrics: None,
+            last_sel_anchor: None,
             on_selection: None,
-            on_center_tap: None,
+            on_tap_zone: None,
             on_open_uri: None,
             on_ink_add: None,
             on_shape_add: None,
@@ -822,8 +828,8 @@ impl NativePdfView {
         &self,
         on_opened: Box<dyn Fn(Result<(usize, String, String, Vec<TocEntry>), String>)>,
         on_metrics: Box<dyn Fn(usize, usize)>,
-        on_selection: Box<dyn Fn(usize, String, (f64, f64, f64, f64))>,
-        on_center_tap: Box<dyn Fn()>,
+        on_selection: Box<dyn Fn(usize, String, (f64, f64, f64, f64), (f64, f64))>,
+        on_tap_zone: Box<dyn Fn(usize)>,
         on_open_uri: Box<dyn Fn(String)>,
         on_ink_add: Box<dyn Fn(InkStroke)>,
         on_shape_add: Box<dyn Fn(PdfShape)>,
@@ -835,7 +841,7 @@ impl NativePdfView {
         s.on_opened = Some(on_opened);
         s.on_metrics = Some(on_metrics);
         s.on_selection = Some(on_selection);
-        s.on_center_tap = Some(on_center_tap);
+        s.on_tap_zone = Some(on_tap_zone);
         s.on_open_uri = Some(on_open_uri);
         s.on_ink_add = Some(on_ink_add);
         s.on_shape_add = Some(on_shape_add);
@@ -886,6 +892,7 @@ impl NativePdfView {
         s.shapes.clear();
         s.search_rects.clear();
         s.search_page = None;
+        s.last_sel_anchor = None;
     }
 
     pub fn apply_settings(&self, settings: &ReaderSettings, zoom: f64, tool: &str, color: &str) {
@@ -899,6 +906,14 @@ impl NativePdfView {
         s.blue_light = settings.blue_light_filter;
         s.paginated = settings.paginated;
         s.auto_crop = settings.pdf_auto_crop;
+        let next_cols = if settings.pdf_article_cols == 2 || settings.pdf_article_cols == 3 { settings.pdf_article_cols } else { 0 };
+        if s.article_cols != next_cols {
+            s.article_cols = next_cols;
+            s.article_col_idx = 0;
+            s.scroll_x = 0.0;
+            s.render_gen = s.render_gen.wrapping_add(1);
+            s.in_flight.clear();
+        }
         s.active_tool = tool.to_string();
         s.draw_color = color.to_string();
         if (s.zoom - zoom).abs() > 0.001 {
@@ -907,6 +922,18 @@ impl NativePdfView {
             s.in_flight.clear();
         }
         s.last_layout_w = 0.0;
+        s.area.queue_draw();
+    }
+
+    pub fn set_article_cols(&self, cols: i32) {
+        let mut s = self.inner.borrow_mut();
+        let next = if cols == 2 || cols == 3 { cols } else { 0 };
+        s.article_cols = next;
+        s.article_col_idx = 0;
+        s.scroll_x = 0.0;
+        s.last_layout_w = 0.0;
+        s.render_gen = s.render_gen.wrapping_add(1);
+        s.in_flight.clear();
         s.area.queue_draw();
     }
 
@@ -928,6 +955,7 @@ impl NativePdfView {
                 s.scroll_y = top;
             }
             s.scroll_x = 0.0;
+            s.last_sel_anchor = None;
             s.area.queue_draw();
         }
         self.schedule_metrics();
@@ -938,7 +966,23 @@ impl NativePdfView {
         {
             let mut s = self.inner.borrow_mut();
             if s.page_sizes.is_empty() { return; }
-            if s.paginated {
+            if s.article_cols >= 2 {
+                let next_col = s.article_col_idx + delta;
+                if next_col >= 0 && next_col < s.article_cols {
+                    s.article_col_idx = next_col;
+                    s.last_sel_anchor = None;
+                    s.area.queue_draw();
+                    return;
+                } else if delta > 0 && s.current_page + 1 < s.page_sizes.len() {
+                    s.current_page += 1;
+                    s.article_col_idx = 0;
+                    if let Some(&top) = s.page_tops.get(s.current_page) { s.scroll_y = top; }
+                } else if delta < 0 && s.current_page > 0 {
+                    s.current_page -= 1;
+                    s.article_col_idx = s.article_cols - 1;
+                    if let Some(&top) = s.page_tops.get(s.current_page) { s.scroll_y = top; }
+                }
+            } else if s.paginated {
                 let next = (s.current_page as i32 + delta).clamp(0, s.page_sizes.len() as i32 - 1) as usize;
                 s.current_page = next;
                 if let Some(&top) = s.page_tops.get(next) { s.scroll_y = top; }
@@ -947,6 +991,7 @@ impl NativePdfView {
                 let max_y = (s.total_height - view_h).max(0.0);
                 s.scroll_y = (s.scroll_y + delta as f64 * view_h * 0.88).clamp(0.0, max_y);
             }
+            s.last_sel_anchor = None;
             s.area.queue_draw();
         }
         self.schedule_metrics();
@@ -1073,7 +1118,10 @@ impl NativePdfView {
                         }
                     }
                     WorkerResp::Selected { gen: _, page_idx, text, norm } => {
-                        sel_cb_payload = Some((page_idx, text, norm));
+                        let s = inner_c.borrow();
+                        if !s.opening && s.tx.is_some() && page_idx < s.page_sizes.len() {
+                            sel_cb_payload = Some((page_idx, text, norm));
+                        }
                     }
                     WorkerResp::SearchDone { gen: _, needle: _, page_idx, rects } => {
                         let mut s = inner_c.borrow_mut();
@@ -1098,9 +1146,14 @@ impl NativePdfView {
             }
             if let Some((pg, txt, norm)) = sel_cb_payload {
                 let mut s = inner_c.borrow_mut();
+                let anchor = s.last_sel_anchor.take().unwrap_or_else(|| {
+                    let vw = s.area.allocated_width().max(1) as f64;
+                    let vh = s.area.allocated_height().max(1) as f64;
+                    (vw * 0.5, vh * 0.35)
+                });
                 if let Some(cb) = s.on_selection.take() {
                     drop(s);
-                    cb(pg, txt, norm);
+                    cb(pg, txt, norm, anchor);
                     inner_c.borrow_mut().on_selection = Some(cb);
                 }
             }
@@ -1165,6 +1218,18 @@ impl NativePdfView {
 
     fn page_rect_on_screen(&self, s: &PdfInner, idx: usize, view_w: f64, view_h: f64) -> (f64, f64, f64, f64, f64) {
         let (pw, ph) = s.page_sizes[idx];
+        if s.article_cols >= 2 {
+            let cols = s.article_cols as f64;
+            let col_fit_w = (view_w - 40.0).max(240.0);
+            let draw_w = col_fit_w * cols * s.zoom;
+            let sc = draw_w / pw.max(1.0);
+            let draw_h = ph * sc;
+            let col_w = draw_w / cols;
+            let col_idx = s.article_col_idx.clamp(0, s.article_cols - 1) as f64;
+            let x = 20.0 - col_idx * col_w + (col_fit_w - col_w) * 0.5;
+            let y = if s.paginated { 18.0 } else { s.page_tops[idx] - s.scroll_y };
+            return (x, y, draw_w, draw_h, sc);
+        }
         let draw_w = if s.paginated {
             let fit_w = (view_w - 32.0).max(200.0);
             let fit_h = (view_h - 32.0).max(200.0);
@@ -1301,13 +1366,49 @@ impl NativePdfView {
                     }
                 }
 
-                // User highlights
+                // User highlights (supports highlight / underline / wavy / strike)
                 for h in s.highlights.iter().filter(|h| h.chapter == i) {
                     if let Some((x0, y0, x1, y1)) = h.pdf_rect {
                         let (hr, hg, hb, ha) = highlight_rgba(&h.color);
-                        cr.set_source_rgba(hr, hg, hb, ha);
-                        cr.rectangle(px + x0 * dw, py + y0 * dh, (x1 - x0) * dw, (y1 - y0) * dh);
-                        let _ = cr.fill();
+                        let hx = px + x0 * dw;
+                        let hy = py + y0 * dh;
+                        let hw = (x1 - x0) * dw;
+                        let hh = (y1 - y0) * dh;
+                        match h.style.as_str() {
+                            "underline" => {
+                                cr.set_source_rgba(hr, hg, hb, 0.92);
+                                cr.set_line_width(2.0);
+                                cr.move_to(hx, hy + hh);
+                                cr.line_to(hx + hw, hy + hh);
+                                let _ = cr.stroke();
+                            }
+                            "wavy" => {
+                                cr.set_source_rgba(hr, hg, hb, 0.92);
+                                cr.set_line_width(1.6);
+                                let wy = hy + hh;
+                                let mut wx = hx;
+                                cr.move_to(wx, wy);
+                                let mut up = true;
+                                while wx < hx + hw {
+                                    wx = (wx + 4.0).min(hx + hw);
+                                    cr.line_to(wx, if up { wy - 2.0 } else { wy + 1.5 });
+                                    up = !up;
+                                }
+                                let _ = cr.stroke();
+                            }
+                            "strike" => {
+                                cr.set_source_rgba(hr, hg, hb, 0.92);
+                                cr.set_line_width(2.0);
+                                cr.move_to(hx, hy + hh * 0.5);
+                                cr.line_to(hx + hw, hy + hh * 0.5);
+                                let _ = cr.stroke();
+                            }
+                            _ => {
+                                cr.set_source_rgba(hr, hg, hb, ha);
+                                cr.rectangle(hx, hy, hw, hh);
+                                let _ = cr.fill();
+                            }
+                        }
                     }
                 }
 
@@ -1500,8 +1601,7 @@ impl NativePdfView {
         let vh = da.allocated_height().max(1) as f64;
         let mut jump_target = None;
         let mut uri_target = None;
-        let mut center_tap = false;
-        let mut step_dir = 0;
+        let mut tap_zone_idx: Option<usize> = None;
         let mut ink_out = None;
         let mut shape_out = None;
         let mut prompt_out = None;
@@ -1532,16 +1632,19 @@ impl NativePdfView {
                     }
                 }
                 if jump_target.is_none() && uri_target.is_none() {
-                    let ratio = x / vw.max(1.0);
-                    if ratio < 0.25 { step_dir = -1; }
-                    else if ratio > 0.75 { step_dir = 1; }
-                    else { center_tap = true; }
+                    let col = ((x / vw.max(1.0)) * 3.0).floor().clamp(0.0, 2.0) as usize;
+                    let row = ((y / vh.max(1.0)) * 3.0).floor().clamp(0.0, 2.0) as usize;
+                    tap_zone_idx = Some(row * 3 + col);
                 }
             } else if let (Some(i), Some(a), Some(b)) = (page_opt, a_opt, b_opt) {
                 match s.active_tool.as_str() {
                     "select" => {
                         let (pw, ph) = s.page_sizes[i];
                         let norm = (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
+                        let (px, py, dw, dh, _) = self.page_rect_on_screen(&s, i, vw, vh);
+                        let ax = (px + ((norm.0 + norm.2) * 0.5) * dw).clamp(24.0, (vw - 24.0).max(24.0));
+                        let ay = (py + norm.1 * dh).clamp(16.0, (vh - 24.0).max(16.0));
+                        s.last_sel_anchor = Some((ax, ay));
                         sel_req = Some((i, norm.0 * pw, norm.1 * ph, norm.2 * pw, norm.3 * ph, norm));
                     }
                     "pen" | "highlighter" => {
@@ -1578,12 +1681,10 @@ impl NativePdfView {
                 cb(u);
                 self.inner.borrow_mut().on_open_uri = Some(cb);
             }
-        } else if step_dir != 0 {
-            self.step_page(step_dir);
-        } else if center_tap {
-            if let Some(cb) = self.inner.borrow_mut().on_center_tap.take() {
-                cb();
-                self.inner.borrow_mut().on_center_tap = Some(cb);
+        } else if let Some(zone) = tap_zone_idx {
+            if let Some(cb) = self.inner.borrow_mut().on_tap_zone.take() {
+                cb(zone);
+                self.inner.borrow_mut().on_tap_zone = Some(cb);
             }
         }
         if let Some(k) = ink_out {

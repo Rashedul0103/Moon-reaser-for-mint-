@@ -5,14 +5,17 @@
 import type { DebProject } from '../lib/debBuilder';
 import {
   DEFAULT_PREVIEW_SETTINGS,
+  DEFAULT_TAP_ZONES,
   FONT_OPTIONS,
   PREVIEW_THEMES,
+  TAP_ZONE_OPTIONS,
   TEXTURE_OPTIONS,
   type PageAnimation,
   type PageTexture,
   type PreviewSettings,
   type PreviewTheme,
   type ShelfStyle,
+  type TapZoneAction,
   type TextAlignMode,
 } from './previewData';
 
@@ -36,6 +39,9 @@ export interface LiveGtkCssColors {
   drawerHoverBg: string;
   dockBg: string;
   dockFg: string;
+  dockBorder: string;
+  dockRadius: string;
+  dockShadow: string;
   dockButtonBg: string;
   dockButtonFg: string;
   dockButtonHoverBg: string;
@@ -44,6 +50,16 @@ export interface LiveGtkCssColors {
   toastBg: string;
   toastFg: string;
   toastBorder: string;
+  selPopoverBg: string;
+  selPopoverFg: string;
+  selPopoverBorder: string;
+  selPopoverRadius: string;
+  selPopoverShadow: string;
+  infoPopoverBg: string;
+  infoPopoverFg: string;
+  infoPopoverBorder: string;
+  infoPopoverRadius: string;
+  infoPopoverShadow: string;
   shelfStyles: Record<string, LiveShelfStyleColors>;
 }
 
@@ -92,7 +108,7 @@ function extractCssRuleBody(source: string, selector: string): string | null {
 function extractCssProp(ruleBody: string | null, prop: string, fallback: string): string {
   if (!ruleBody) return fallback;
   const escaped = prop.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`${escaped}\\s*:\\s*([^;]+)`, 'i');
+  const re = new RegExp(`(?:^|[;\\s])${escaped}\\s*:\\s*([^;]+)`, 'i');
   const m = ruleBody.match(re);
   return m ? m[1].trim() : fallback;
 }
@@ -278,6 +294,8 @@ export function extractLivePreviewSpec(project: DebProject): LivePreviewSpec {
   const dockHoverRule = extractCssRuleBody(cssBlock, '#moon-bottom-dock button:hover');
   const undoRule = extractCssRuleBody(cssBlock, '#moon-undo-jump');
   const toastRule = extractCssRuleBody(cssBlock, '#moon-toast');
+  const selPopoverRule = extractCssRuleBody(cssBlock, '#moon-sel-popover');
+  const infoPopoverRule = extractCssRuleBody(cssBlock, '#moon-info-popover');
 
   const css: LiveGtkCssColors = {
     headerBg: extractCssProp(headerRule, 'background-color', '#1f6f96'),
@@ -287,16 +305,29 @@ export function extractLivePreviewSpec(project: DebProject): LivePreviewSpec {
     drawerBorder: extractCssProp(drawerRule, 'border-right', '1px solid #0f172a'),
     drawerButtonFg: extractCssProp(drawerBtnRule, 'color', '#e2e8f0'),
     drawerHoverBg: extractCssProp(drawerHoverRule, 'background-color', '#334155'),
-    dockBg: extractCssProp(dockRule, 'background-color', 'rgba(18,24,38,0.96)'),
+    dockBg: extractCssProp(dockRule, 'background-color', 'rgba(15,23,42,0.94)'),
     dockFg: extractCssProp(dockRule, 'color', '#f8fafc'),
-    dockButtonBg: extractCssProp(dockBtnRule, 'background', '#293548'),
+    dockBorder: extractCssProp(dockRule, 'border', '1px solid rgba(148,163,184,0.22)'),
+    dockRadius: extractCssProp(dockRule, 'border-radius', '12px'),
+    dockShadow: extractCssProp(dockRule, 'box-shadow', '0 8px 24px rgba(0,0,0,0.34)'),
+    dockButtonBg: extractCssProp(dockBtnRule, 'background', '#243044'),
     dockButtonFg: extractCssProp(dockBtnRule, 'color', '#e2e8f0'),
-    dockButtonHoverBg: extractCssProp(dockHoverRule, 'background-color', '#3b4b63'),
+    dockButtonHoverBg: extractCssProp(dockHoverRule, 'background-color', '#364761'),
     undoJumpBg: extractCssProp(undoRule, 'background-color', '#0284c7'),
     undoJumpFg: extractCssProp(undoRule, 'color', '#ffffff'),
     toastBg: extractCssProp(toastRule, 'background-color', 'rgba(15,23,42,0.92)'),
     toastFg: extractCssProp(toastRule, 'color', '#f8fafc'),
     toastBorder: extractCssProp(toastRule, 'border', '1px solid rgba(148,163,184,0.28)'),
+    selPopoverBg: extractCssProp(selPopoverRule, 'background-color', 'rgba(15,23,42,0.96)'),
+    selPopoverFg: extractCssProp(selPopoverRule, 'color', '#f8fafc'),
+    selPopoverBorder: extractCssProp(selPopoverRule, 'border', '1px solid rgba(148,163,184,0.28)'),
+    selPopoverRadius: extractCssProp(selPopoverRule, 'border-radius', '10px'),
+    selPopoverShadow: extractCssProp(selPopoverRule, 'box-shadow', '0 10px 28px rgba(0,0,0,0.42)'),
+    infoPopoverBg: extractCssProp(infoPopoverRule, 'background-color', 'rgba(15,23,42,0.97)'),
+    infoPopoverFg: extractCssProp(infoPopoverRule, 'color', '#f1f5f9'),
+    infoPopoverBorder: extractCssProp(infoPopoverRule, 'border', '1px solid rgba(148,163,184,0.32)'),
+    infoPopoverRadius: extractCssProp(infoPopoverRule, 'border-radius', '10px'),
+    infoPopoverShadow: extractCssProp(infoPopoverRule, 'box-shadow', '0 12px 30px rgba(0,0,0,0.46)'),
     shelfStyles: parseShelfCssBlock(mainRs),
   };
 
@@ -341,7 +372,27 @@ export function extractLivePreviewSpec(project: DebProject): LivePreviewSpec {
   const statusShowBattery = parseRustBoolField(defBlock, 'status_show_battery') ?? true;
   const statusShowTime = parseRustBoolField(defBlock, 'status_show_time') ?? true;
   const readingRuler = parseRustBoolField(defBlock, 'reading_ruler') ?? false;
-  const preferRichWeb = parseRustBoolField(defBlock, 'prefer_rich_web') ?? false;
+  const rawArticleCols = parseRustIntField(defBlock, 'pdf_article_cols') ?? 0;
+  const pdfArticleCols: 0 | 2 | 3 = rawArticleCols === 2 || rawArticleCols === 3 ? rawArticleCols : 0;
+
+  let tapZones: TapZoneAction[] = [...DEFAULT_TAP_ZONES];
+  const tzFnStart = libRs.indexOf('pub fn default_tap_zones');
+  if (tzFnStart !== -1) {
+    const tzSlice = libRs.slice(tzFnStart, tzFnStart + 500);
+    const vecMatch = tzSlice.match(/vec!\[([\s\S]*?)\]/);
+    if (vecMatch) {
+      const validIds = new Set(TAP_ZONE_OPTIONS.map((o) => o.id));
+      const parsed: TapZoneAction[] = [];
+      const qRe = /"([^"]+)"/g;
+      let qm: RegExpExecArray | null;
+      while ((qm = qRe.exec(vecMatch[1])) !== null && parsed.length < 9) {
+        if (validIds.has(qm[1] as TapZoneAction)) {
+          parsed.push(qm[1] as TapZoneAction);
+        }
+      }
+      if (parsed.length === 9) tapZones = parsed;
+    }
+  }
 
   const lineHeight =
     lineSpacing !== null ? Number(Math.max(1.2, Math.min(2.2, 1.2 + lineSpacing * 0.07)).toFixed(2)) : DEFAULT_PREVIEW_SETTINGS.lineHeight;
@@ -369,7 +420,8 @@ export function extractLivePreviewSpec(project: DebProject): LivePreviewSpec {
     dualPageSpread: dualPage,
     dropCaps,
     readingRuler,
-    preferRichWeb,
+    pdfArticleCols,
+    tapZones,
     showTitleInStatus: statusShowTitle,
     showPercentInStatus: statusShowPct,
     showEtaInStatus: statusShowEta,

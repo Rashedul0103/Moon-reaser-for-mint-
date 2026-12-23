@@ -66,7 +66,7 @@ export const MINT_TEMPLATES: MintTemplateInfo[] = [
         priority: 'optional',
         maintainerName: 'Linux Mint Developer',
         maintainerEmail: 'dev@example.org',
-        depends: 'libgtk-3-0, libpoppler-glib8t64 | libpoppler-glib8, librsvg2-common, mupdf-tools, qpdf, sqlite3, libsecret-tools, unzip, poppler-utils, djvulibre-bin, p7zip-full, speech-dispatcher, curl, rclone',
+        depends: 'librsvg2-common, mupdf-tools, qpdf, sqlite3, libsecret-tools, unzip, poppler-utils, djvulibre-bin, p7zip-full, speech-dispatcher, curl, rclone',
         homepage: '',
         shortDescription: 'Pure native Rust Moon+ Reader Pro v4 suite with Poppler, Pango/Cairo, DOCX, WebDAV & Android sync',
         longDescription:

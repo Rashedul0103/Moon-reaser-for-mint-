@@ -32,11 +32,11 @@ use formats::{
     OpdsEntry, PdfPageData, SinglePageAnnots, TocEntry,
 };
 use library::{
-    ai_provider_endpoint_label, apply_eye_care_hex, book_id_for_path, books_download_dir,
-    cache_dir, clear_secret_in_keyring, content_fingerprint, default_tap_zones, keyring_available,
+    apply_eye_care_hex, book_id_for_path, books_download_dir, cache_dir,
+    clear_secret_in_keyring, content_fingerprint, default_tap_zones, keyring_available,
     now_millis, now_secs, prune_old_cache, quotes_dir, read_system_battery_label,
-    resolve_theme_rgb, AiProviderConfig, BookEntry, Bookmark, Highlight, InkStroke,
-    LibraryStore, PdfShape, ReplaceRule, TtsRegexRule, THEMES,
+    resolve_theme_rgb, store_secret_in_keyring, validate_ai_endpoint, AiProviderConfig, BookEntry,
+    Bookmark, Highlight, InkStroke, LibraryStore, PdfShape, ReplaceRule, TtsRegexRule, THEMES,
 };
 use native_image::NativeImageView;
 use native_pdf::NativePdfView;
@@ -90,6 +90,7 @@ struct AppState {
     total_pages: usize,
     current_chapter_chars: usize,
     page_load_seq: u64,
+    open_seq: u64,
     image_zoom: f64,
     active_pdf_tool: String,
     active_draw_color: String,
@@ -176,6 +177,10 @@ struct AppState {
 }
 
 fn main() {
+    if std::env::args().skip(1).any(|a| a == "--version" || a == "-V") {
+        println!("mint-moon-reader-rs {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let app = gtk::Application::builder()
         .application_id("org.mint.MoonReaderRs")
         .flags(gio::ApplicationFlags::HANDLES_OPEN)
@@ -771,6 +776,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
         total_pages: 1,
         current_chapter_chars: 0,
         page_load_seq: 0,
+        open_seq: 0,
         image_zoom: 1.0,
         active_pdf_tool: "select".to_string(),
         active_draw_color: "#dc2626".to_string(),
@@ -1118,11 +1124,19 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
                 let mut s = st.borrow_mut();
                 s.store.settings.webdav_url = s.webdav_url_entry.text().trim().to_string();
                 s.store.settings.webdav_user = s.webdav_user_entry.text().trim().to_string();
-                s.store.settings.webdav_pass = s.webdav_pass_entry.text().to_string();
+                let pw = s.webdav_pass_entry.text().to_string();
+                s.store.settings.webdav_pass = pw.clone();
                 let po_dir = s.sync_po_entry.text().trim().to_string();
                 if !po_dir.is_empty() { s.store.settings.android_po_dir = po_dir; }
+                let kr_warn = if !pw.is_empty() && s.store.settings.use_keyring {
+                    store_secret_in_keyring("webdav_pass", &pw).err()
+                } else { None };
                 s.store.save();
-                s.sync_status_lbl.set_text("Syncing WebDAV in background...");
+                if let Some(err) = kr_warn {
+                    s.sync_status_lbl.set_text(&format!("Syncing WebDAV (session-only password; {})", err));
+                } else {
+                    s.sync_status_lbl.set_text("Syncing WebDAV in background...");
+                }
                 s.store.clone()
             };
             let (tx, rx) = async_channel::bounded::<(LibraryStore, Result<String, String>)>(1);
@@ -1960,6 +1974,7 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
     { let st = Rc::clone(state); add_chk(&mut row, "Two-Page Open Book Spread", settings.dual_page, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.dual_page = v; s.store.save(); } apply_live_settings(&st); })); }
     { let st = Rc::clone(state); add_chk(&mut row, "Book Drop-Caps & First-Line Indent", settings.drop_caps, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.drop_caps = v; s.store.save(); } apply_live_settings(&st); })); }
     { let st = Rc::clone(state); add_chk(&mut row, "Reading Ruler Spotlight", settings.reading_ruler, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.reading_ruler = v; s.store.save(); } apply_live_settings(&st); })); }
+    { let st = Rc::clone(state); add_chk(&mut row, "De-hyphenate PDF Line Ends (Reflow)", settings.pdf_dehyphenate, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.pdf_dehyphenate = v; s.store.save(); } reload_active_chapter(&st); })); }
     { let st = Rc::clone(state); add_chk(&mut row, "Enable Online Translate (Google Translate API)", settings.enable_translate, Box::new(move |v| { let mut s = st.borrow_mut(); s.store.settings.enable_translate = v; s.store.save(); })); }
     { let st = Rc::clone(state); add_chk(&mut row, "Enable AI Dictionary (Configured Endpoint)", settings.enable_ai, Box::new(move |v| { let mut s = st.borrow_mut(); s.store.settings.enable_ai = v; s.store.save(); })); }
     { let st = Rc::clone(state); add_chk(&mut row, "Status: Show Mini Bar", settings.show_status_bar, Box::new(move |v| { let mut s = st.borrow_mut(); s.status_bar.set_visible(v); s.store.settings.show_status_bar = v; s.store.save(); })); }
@@ -2250,9 +2265,9 @@ fn open_ai_providers_dialog(state: &Rc<RefCell<AppState>>) {
         });
     }
     let kr_msg = if keyring_available() {
-        "System Keyring (libsecret): Active — API keys are stored in the OS keyring and scrubbed from library.json."
+        "System Keyring (libsecret): Active — API keys are stored only in the OS keyring (never written to library.json). Non-HTTPS remote endpoints are refused."
     } else {
-        "System Keyring (libsecret) unavailable — install libsecret-tools. Fallback uses 0600 local JSON."
+        "No Secret Service keyring running — API keys will NOT be written to disk. Start gnome-keyring-daemon or install libsecret-tools to persist keys."
     };
     let kr_lbl = gtk::Label::new(Some(kr_msg));
     kr_lbl.set_xalign(0.0);
@@ -2274,9 +2289,9 @@ fn open_ai_providers_dialog(state: &Rc<RefCell<AppState>>) {
         kind_c.append(Some(id), lbl);
     }
     kind_c.set_active_id(Some("gemini"));
-    let url_e = gtk::Entry::new(); url_e.set_placeholder_text(Some("API URL (leave blank for official default)"));
+    let url_e = gtk::Entry::new(); url_e.set_placeholder_text(Some("https:// Endpoint URL (blank = official default)"));
     let model_e = gtk::Entry::new(); model_e.set_text("gemini-2.5-flash");
-    let key_e = gtk::Entry::new(); key_e.set_visibility(false); key_e.set_placeholder_text(Some(if keyring_available() { "API Key (stored in libsecret keyring)" } else { "API Key (0600 JSON fallback)" }));
+    let key_e = gtk::Entry::new(); key_e.set_visibility(false); key_e.set_placeholder_text(Some(if keyring_available() { "API Key (libsecret keyring only)" } else { "API Key (keyring offline — not saved to disk)" }));
     let add_b = gtk::Button::with_label("Add & Activate API Profile");
 
     form.attach(&gtk::Label::new(Some("Name:")), 0, 0, 1, 1); form.attach(&name_e, 1, 0, 1, 1);
@@ -2290,20 +2305,38 @@ fn open_ai_providers_dialog(state: &Rc<RefCell<AppState>>) {
     populate_ai_providers_list(&list_box, state);
 
     {
-        let st = Rc::clone(state); let lb = list_box.clone();
+        let st = Rc::clone(state); let lb = list_box.clone(); let dlg_ref = dlg.clone();
         let ne = name_e.clone(); let kc = kind_c.clone(); let me = model_e.clone(); let ke = key_e.clone(); let ue = url_e.clone();
         add_b.connect_clicked(move |_| {
             let name = ne.text().trim().to_string();
             let kind = kc.active_id().map(|x| x.to_string()).unwrap_or_else(|| "openai".to_string());
             let model = me.text().trim().to_string();
+            let api_url = ue.text().trim().to_string();
+            let api_key = ke.text().trim().to_string();
             if name.is_empty() || model.is_empty() { return; }
             let pid = format!("ai-{}", now_millis());
+            let cfg = AiProviderConfig {
+                id: pid.clone(), name, kind, api_url, model, api_key: api_key.clone(), ..Default::default()
+            };
+            if let Err(url_err) = validate_ai_endpoint(&cfg) {
+                let err_dlg = gtk::MessageDialog::new(Some(&dlg_ref), gtk::DialogFlags::MODAL, gtk::MessageType::Error, gtk::ButtonsType::Ok, "Insecure Endpoint Refused");
+                err_dlg.set_secondary_text(Some(&url_err));
+                err_dlg.run(); err_dlg.close();
+                return;
+            }
+            if !api_key.is_empty() {
+                if let Err(kr_err) = store_secret_in_keyring(&format!("ai_{}", pid), &api_key) {
+                    let ask = gtk::MessageDialog::new(Some(&dlg_ref), gtk::DialogFlags::MODAL, gtk::MessageType::Warning, gtk::ButtonsType::YesNo, "Keyring Unavailable — Key Not Saved to Disk");
+                    ask.set_secondary_text(Some(&format!("{}\\n\\nKeep this key in memory for the current session only?", kr_err)));
+                    let resp = ask.run(); ask.close();
+                    if resp != gtk::ResponseType::Yes {
+                        return;
+                    }
+                }
+            }
             {
                 let mut s = st.borrow_mut();
-                s.store.settings.ai_providers.push(AiProviderConfig {
-                    id: pid.clone(), name, kind, api_url: ue.text().trim().to_string(), model,
-                    api_key: ke.text().trim().to_string(), ..Default::default()
-                });
+                s.store.settings.ai_providers.push(cfg);
                 s.store.settings.active_ai_provider_id = pid;
                 s.store.save();
             }
@@ -2794,13 +2827,16 @@ fn open_book_with_pw(state: &Rc<RefCell<AppState>>, path: &Path, pw_opt: Option<
         return;
     }
 
-    {
+    let my_open_seq = {
         let mut s = state.borrow_mut();
+        s.open_seq = s.open_seq.wrapping_add(1);
+        s.info_req_gen = s.info_req_gen.wrapping_add(1);
         s.active_pdf_path = if ext == "pdf" { Some(path.to_path_buf()) } else { None };
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Book".to_string());
         s.header.set_subtitle(Some(&format!("Opening {}...", name)));
         s.status_label.set_text("Preparing book layout & pages...");
-    }
+        s.open_seq
+    };
 
     let path_bg = path.to_path_buf();
     let pw_bg = pw_opt.clone();
@@ -2814,7 +2850,9 @@ fn open_book_with_pw(state: &Rc<RefCell<AppState>>, path: &Path, pw_opt: Option<
     let pw_ui = pw_opt;
     glib::spawn_future_local(async move {
         if let Ok(res) = rx.recv().await {
-            finish_open_book(&st, &path_ui, pw_ui, res);
+            if st.borrow().open_seq == my_open_seq {
+                finish_open_book(&st, &path_ui, pw_ui, res);
+            }
         }
     });
 }
@@ -3025,6 +3063,7 @@ fn check_open_cloud_prompt(state: &Rc<RefCell<AppState>>, book: BookEntry) {
     if store_snap.settings.webdav_url.trim().is_empty() && store_snap.settings.sync_folder.trim().is_empty() {
         return;
     }
+    let book_id = book.id.clone();
     let (tx, rx) = async_channel::bounded::<Option<(u64, usize, usize, Option<u8>, String)>>(1);
     std::thread::spawn(move || {
         let _ = tx.send_blocking(check_cloud_po_for_book(&store_snap, &book));
@@ -3032,6 +3071,9 @@ fn check_open_cloud_prompt(state: &Rc<RefCell<AppState>>, book: BookEntry) {
     let st = Rc::clone(state);
     glib::spawn_future_local(async move {
         let Ok(found_opt) = rx.recv().await else { return; };
+        if st.borrow().current_book_id.as_deref() != Some(book_id.as_str()) {
+            return;
+        }
         if let Some((r_ms, r_chap, r_off, r_pct, src)) = found_opt {
             let win = st.borrow().window.clone();
             let dlg = gtk::MessageDialog::new(Some(&win), gtk::DialogFlags::MODAL, gtk::MessageType::Question, gtk::ButtonsType::YesNo, "Newer Cloud Position Found");
@@ -3140,35 +3182,53 @@ fn prefetch_adjacent_lazy_image(state: &Rc<RefCell<AppState>>, cur_idx: usize) {
     });
 }
 
-fn plain_text_to_simple_html(txt: &str) -> String {
+fn plain_text_to_simple_html(txt: &str, dehyphenate: bool) -> String {
     let mut out = String::new();
     let normalized = txt.replace("\\r\\n", "\\n");
-    // De-hyphenate wrapped line ends common in PDF text extraction (e.g. "inter-\\nnational")
-    let mut dehyph = String::with_capacity(normalized.len());
-    let mut chars = normalized.chars().peekable();
-    let mut prev_alpha = false;
-    while let Some(ch) = chars.next() {
-        if ch == '-' && prev_alpha {
-            let mut look = chars.clone();
-            if look.next() == Some('\\n') {
-                while let Some(&sp) = look.peek() {
-                    if sp == ' ' || sp == '\\t' { look.next(); } else { break; }
-                }
-                if let Some(&next_ch) = look.peek() {
-                    if next_ch.is_lowercase() {
-                        chars.next();
-                        while let Some(&sp) = chars.peek() {
-                            if sp == ' ' || sp == '\\t' { chars.next(); } else { break; }
+    // Conservative PDF line-end de-hyphenation (toggleable via Aa Options).
+    // Joins only when the next line starts lowercase and the trailing token isn't a common compound prefix.
+    let dehyph = if !dehyphenate {
+        normalized
+    } else {
+        const COMPOUND_PREFIXES: &[&str] = &[
+            "well", "self", "non", "pre", "post", "multi", "cross", "co", "re", "ex",
+            "anti", "semi", "sub", "over", "under", "high", "low", "long", "short",
+            "full", "half", "part", "all", "off", "in", "out", "up", "one", "two",
+            "three", "state", "end", "the", "of", "to", "free", "open", "real", "user",
+        ];
+        let mut buf = String::with_capacity(normalized.len());
+        let mut chars = normalized.chars().peekable();
+        let mut cur_word = String::new();
+        while let Some(ch) = chars.next() {
+            if ch == '-' && !cur_word.is_empty() {
+                let mut look = chars.clone();
+                if look.next() == Some('\\n') {
+                    while let Some(&sp) = look.peek() {
+                        if sp == ' ' || sp == '\\t' { look.next(); } else { break; }
+                    }
+                    if let Some(&next_ch) = look.peek() {
+                        let lower_word = cur_word.to_ascii_lowercase();
+                        let is_compound = COMPOUND_PREFIXES.contains(&lower_word.as_str());
+                        if next_ch.is_lowercase() && !is_compound {
+                            chars.next();
+                            while let Some(&sp) = chars.peek() {
+                                if sp == ' ' || sp == '\\t' { chars.next(); } else { break; }
+                            }
+                            cur_word.clear();
+                            continue;
                         }
-                        prev_alpha = false;
-                        continue;
                     }
                 }
             }
+            if ch.is_alphabetic() {
+                cur_word.push(ch);
+            } else {
+                cur_word.clear();
+            }
+            buf.push(ch);
         }
-        prev_alpha = ch.is_alphabetic();
-        dehyph.push(ch);
-    }
+        buf
+    };
     for para in dehyph.split("\\n\\n") {
         let joined = para
             .lines()
@@ -3302,7 +3362,7 @@ fn load_chapter_at(
                     let body = if !p.reflow_html.trim().is_empty() {
                         p.reflow_html.clone()
                     } else {
-                        plain_text_to_simple_html(&p.plain_text)
+                        plain_text_to_simple_html(&p.plain_text, s.store.settings.pdf_dehyphenate)
                     };
                     s.current_chapter_chars = p.plain_text.len();
                     s.active_engine = ActiveEngine::NativeReflow;
@@ -3336,7 +3396,7 @@ fn load_chapter_at(
                 let body = if !loaded_page.reflow_html.trim().is_empty() {
                     loaded_page.reflow_html.clone()
                 } else {
-                    plain_text_to_simple_html(&loaded_page.plain_text)
+                    plain_text_to_simple_html(&loaded_page.plain_text, s.store.settings.pdf_dehyphenate)
                 };
                 let pt_len = loaded_page.plain_text.len();
                 if idx < s.chapters.len() && matches!(s.chapters[idx].content, ChapterContent::PdfPage(_)) {
@@ -3648,6 +3708,7 @@ fn save_inline_note_bubble(state: &Rc<RefCell<AppState>>) {
 
 fn dismiss_selection_popup(state: &Rc<RefCell<AppState>>) {
     let mut s = state.borrow_mut();
+    s.info_req_gen = s.info_req_gen.wrapping_add(1);
     s.pending_sel = None;
     s.hl_popover.popdown();
     s.info_popover.popdown();
@@ -3657,6 +3718,7 @@ fn dismiss_selection_or_toggle_hud(state: &Rc<RefCell<AppState>>) {
     let was_open = {
         let mut s = state.borrow_mut();
         if s.hl_popover.is_visible() || s.info_popover.is_visible() {
+            s.info_req_gen = s.info_req_gen.wrapping_add(1);
             s.pending_sel = None;
             s.hl_popover.popdown();
             s.info_popover.popdown();
@@ -3774,7 +3836,7 @@ fn translate_selected_text(state: &Rc<RefCell<AppState>>) {
         if let Ok(res) = rx.recv().await {
             let msg = res.unwrap_or_else(|e| e);
             let s = st.borrow();
-            if s.info_req_gen == req_id {
+            if s.info_req_gen == req_id && s.info_popover.is_visible() {
                 s.status_label.set_text("Translation ready.");
                 s.info_title_lbl.set_text(&format!("Translate ({})", lang));
                 s.info_body_lbl.set_text(&msg);
@@ -3794,10 +3856,16 @@ fn ask_ai_on_selection(state: &Rc<RefCell<AppState>>) {
     };
     let Some(prov) = prov_opt else { return };
     if txt.trim().is_empty() { return; }
-    let endpoint = ai_provider_endpoint_label(&prov);
+    let endpoint = match validate_ai_endpoint(&prov) {
+        Ok(u) => u,
+        Err(err) => {
+            show_info_bubble(state, "Insecure Endpoint Refused", &err, false, true);
+            return;
+        }
+    };
     if !enabled {
         let msg = format!(
-            "AI Dictionary is off by default for privacy. Enable it in Aa Options or AI Settings to send selected text to {} ({}). API keys are stored in the system keyring (libsecret) when available.",
+            "AI Dictionary is off by default for privacy. Enable it in Aa Options or AI Settings to send selected text to {} ({}). API keys are stored in the libsecret keyring only (never written to plain files).",
             prov.name, endpoint
         );
         show_info_bubble(state, "Ask AI Disabled (Opt-in)", &msg, false, true);
@@ -3817,7 +3885,7 @@ fn ask_ai_on_selection(state: &Rc<RefCell<AppState>>) {
         if let Ok(res_raw) = rx.recv().await {
             let res = res_raw.unwrap_or_else(|e| e);
             let s = st.borrow();
-            if s.info_req_gen == req_id {
+            if s.info_req_gen == req_id && s.info_popover.is_visible() {
                 s.status_label.set_text("AI response ready.");
                 s.info_title_lbl.set_text(&format!("AI · {}", prov.name));
                 s.info_body_lbl.set_text(&res);

@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::library::{cache_dir, now_secs, quotes_dir, AiProviderConfig, Highlight};
+use crate::library::{cache_dir, now_secs, quotes_dir, validate_ai_endpoint, AiProviderConfig, Highlight};
 
 // =========================================================================
 // OFFLINE STARDICT DICTIONARY + ONLINE TRANSLATION + MULTI-API AI DICT (#13)
@@ -157,6 +157,8 @@ pub fn query_ai_provider(provider: &AiProviderConfig, passage: &str, mode: &str)
     if clean.is_empty() {
         return Err("Select a word or passage first.".to_string());
     }
+    let validated_url = validate_ai_endpoint(provider)?;
+    let _ = &validated_url;
     let user_prompt = if mode == "explain" {
         format!("Explain this book excerpt clearly, including difficult terms and context:\\n\\n{}", clean)
     } else {

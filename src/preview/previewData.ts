@@ -100,6 +100,7 @@ export interface PreviewSettings {
   readingRuler: boolean;
   enableTranslate: boolean;
   enableAi: boolean;
+  pdfDehyphenate: boolean;
   pdfArticleCols: 0 | 2 | 3;
   tapZones: TapZoneAction[];
   showTitleInStatus: boolean;
@@ -130,6 +131,7 @@ export const DEFAULT_PREVIEW_SETTINGS: PreviewSettings = {
   readingRuler: false,
   enableTranslate: false,
   enableAi: false,
+  pdfDehyphenate: true,
   pdfArticleCols: 0,
   tapZones: [...DEFAULT_TAP_ZONES],
   showTitleInStatus: true,

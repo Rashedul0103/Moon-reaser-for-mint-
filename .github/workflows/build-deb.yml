@@ -160,40 +160,130 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Smoke test under xvfb & record peak memory
+      - name: Measure release peak RSS vs empty GTK3 baseline & 30s idle wake-ups
         run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xvfb xauth time
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xvfb xauth time sysstat strace
           BIN="mint-moon-reader-rs-src/target/release/mint-moon-reader-rs"
+
+          # Verify --version works headless before GUI launch
+          echo "CLI --version: $("$BIN" --version)"
+
+          # Build an empty GTK3 baseline window using the exact same Cargo release profile
+          BASE_DIR="/tmp/gtk3-baseline"
+          rm -rf "$BASE_DIR"
+          mkdir -p "$BASE_DIR/src"
+          cat << 'EOF' > "$BASE_DIR/Cargo.toml"
+          [package]
+          name = "gtk3-baseline"
+          version = "0.1.0"
+          edition = "2021"
+
+          [dependencies]
+          gtk = "0.18"
+          gio = "0.18"
+
+          [profile.release]
+          opt-level = 3
+          lto = "thin"
+          strip = true
+          EOF
+          cat << 'EOF' > "$BASE_DIR/src/main.rs"
+          use gtk::prelude::*;
+          fn main() {
+              let app = gtk::Application::builder()
+                  .application_id("org.mint.GtkBaseline")
+                  .build();
+              app.connect_activate(|app| {
+                  let w = gtk::ApplicationWindow::builder()
+                      .application(app)
+                      .default_width(980)
+                      .default_height(700)
+                      .build();
+                  w.show_all();
+              });
+              app.run();
+          }
+          EOF
+          (cd "$BASE_DIR" && cargo build --release)
+          BASE_BIN="$BASE_DIR/target/release/gtk3-baseline"
+
+          # 1. Measure baseline empty GTK3 window (release)
           set +e
+          xvfb-run -a /usr/bin/time -v timeout --preserve-status 6s "$BASE_BIN" >/tmp/base-stdout.log 2>/tmp/base-time.log
+          BASE_RC=$?
+          # 2. Measure Mint Moon Reader (release)
           xvfb-run -a /usr/bin/time -v timeout --preserve-status 6s "$BIN" >/tmp/xvfb-stdout.log 2>/tmp/xvfb-time.log
           RC=$?
           set -e
-          echo "Smoke test exit code: $RC (124/143 expected after 6s timeout)"
-          cat /tmp/xvfb-time.log
+
+          BASE_RSS="$(awk -F: '/Maximum resident set size/{gsub(/^[ \t]+/, "", $2); print $2}' /tmp/base-time.log || echo 0)"
+          APP_RSS="$(awk -F: '/Maximum resident set size/{gsub(/^[ \t]+/, "", $2); print $2}' /tmp/xvfb-time.log || echo 0)"
+          DELTA_RSS=$((APP_RSS - BASE_RSS))
+
+          # 3. 30-second idle wake-up check
+          IDLE_LOG="/tmp/idle-wakeups.log"
+          set +e
+          xvfb-run -a bash -c '
+            "'"$BIN"'" >/tmp/idle-app.log 2>&1 &
+            APP_PID=$!
+            sleep 3
+            if kill -0 "$APP_PID" 2>/dev/null; then
+              if command -v pidstat >/dev/null 2>&1; then
+                echo "=== pidstat -w -p $APP_PID 1 30 ==="
+                pidstat -w -p "$APP_PID" 1 30 | tail -n 10
+              else
+                echo "=== strace -c -f -p $APP_PID (30s) ==="
+                timeout 30s strace -c -f -p "$APP_PID" 2>&1
+              fi
+              kill "$APP_PID" 2>/dev/null || true
+              wait "$APP_PID" 2>/dev/null || true
+            else
+              echo "App exited early before idle sample"
+            fi
+          ' > "$IDLE_LOG" 2>&1
+          set -e
+          cat "$IDLE_LOG"
+
           {
-            echo "## Smoke Test & Peak RSS (${{ matrix.target }})"
-            echo "- Exit code: \`$RC\` (124/143 = stayed alive for full 6s)"
-            echo "- Peak RSS: \`$(grep -i 'Maximum resident set size' /tmp/xvfb-time.log | xargs || echo 'n/a')\`"
-            echo "- Elapsed: \`$(grep -i 'Elapsed (wall clock)' /tmp/xvfb-time.log | xargs || echo 'n/a')\`"
-            echo "- Binary size: \`$(du -h "$BIN" | cut -f1)\`"
+            echo "## Release Memory Baseline & Idle Check (${{ matrix.target }})"
+            echo "- CLI \`--version\`: \`$("$BIN" --version)\`"
+            echo "- Empty GTK3 baseline peak RSS: \`${BASE_RSS} KB\` (exit \`$BASE_RC\`)"
+            echo "- Mint Moon Reader peak RSS: \`${APP_RSS} KB\` (exit \`$RC\`)"
+            echo "- App overhead above empty GTK3: \`${DELTA_RSS} KB\`"
+            echo "- Release binary size: \`$(du -h "$BIN" | cut -f1)\`"
+            echo "- 30s idle wake-ups:"
+            echo '```text'
+            cat "$IDLE_LOG"
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
           if [ "$RC" -ne 0 ] && [ "$RC" -ne 124 ] && [ "$RC" -ne 143 ]; then
             echo "::error::App crashed during xvfb smoke test (exit $RC)"
             cat /tmp/xvfb-stdout.log || true
             exit 1
           fi
 
-      - name: Rename & inspect built .deb archive
+      - name: Rename & inspect built .deb archive (verify dpkg-shlibdeps)
         run: |
           ARCH="$(dpkg --print-architecture)"
           OUT_DEB="mint-moon-reader-rs_${BUILD_VERSION}_${{ matrix.target }}_${ARCH}.deb"
           mv mint-moon-reader-rs_*.deb "$OUT_DEB"
           dpkg -I "$OUT_DEB"
-          if dpkg-deb -f "$OUT_DEB" Depends | grep -iq 'webkit'; then
-            echo "::error::Found webkit in .deb Depends!"
+          DEPS="$(dpkg-deb -f "$OUT_DEB" Depends)"
+          echo "Resolved Depends: $DEPS"
+          if echo "$DEPS" | grep -iqE 'webkit|soup|javascriptcore'; then
+            echo "::error::Found forbidden webkit/soup/javascriptcore in .deb Depends!"
             exit 1
           fi
-          echo "DEBIAN/control Depends: CLEAN (no webkit)"
+          if ! echo "$DEPS" | grep -qE 'libgtk-3-0(t64)?'; then
+            echo "::error::dpkg-shlibdeps did not emit libgtk-3-0(t64) in Depends!"
+            exit 1
+          fi
+          if ! echo "$DEPS" | grep -qE 'libpoppler-glib8(t64)?'; then
+            echo "::error::dpkg-shlibdeps did not emit libpoppler-glib8(t64) in Depends!"
+            exit 1
+          fi
+          echo "DEBIAN/control Depends: VERIFIED (dpkg-shlibdeps resolved, zero webkit)"
           dpkg -c "$OUT_DEB" | head -n 40
 
       - name: Upload .deb artifact
@@ -202,8 +292,48 @@ jobs:
           name: mint-moon-reader-rs-${{ matrix.target }}
           path: mint-moon-reader-rs_*_${{ matrix.target }}_*.deb
 
-  release:
+  cross-install-check:
     needs: [prepare, build-deb]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download built .deb packages
+        uses: actions/download-artifact@v4
+        with:
+          path: debs
+          merge-multiple: true
+
+      - name: Install each .deb in clean Ubuntu 22.04 and 24.04 containers & run --version
+        run: |
+          echo "## Cross-Release .deb Install Matrix" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Package | Container | Result |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          ls -lh debs/
+          for DEB_PATH in debs/*.deb; do
+            DEB_FILE="$(basename "$DEB_PATH")"
+            for IMG in ubuntu:22.04 ubuntu:24.04; do
+              IS_NATIVE="false"
+              if [[ "$DEB_FILE" == *"mint-21"* && "$IMG" == "ubuntu:22.04" ]]; then IS_NATIVE="true"; fi
+              if [[ "$DEB_FILE" == *"mint-22"* && "$IMG" == "ubuntu:24.04" ]]; then IS_NATIVE="true"; fi
+              set +e
+              OUT="$(docker run --rm -e DEBIAN_FRONTEND=noninteractive -v "$PWD/debs:/debs:ro" "$IMG" bash -c "apt-get update -qq && apt-get install -y -qq /debs/$DEB_FILE && mint-moon-reader-rs --version" 2>&1)"
+              RC=$?
+              set -e
+              echo "=== $DEB_FILE on $IMG (native=$IS_NATIVE, rc=$RC) ==="
+              echo "$OUT" | tail -n 15
+              if [ "$RC" -eq 0 ]; then
+                echo "| \`$DEB_FILE\` | \`$IMG\` | PASS (\`$(echo "$OUT" | tail -n 1)\`) |" >> "$GITHUB_STEP_SUMMARY"
+              elif [ "$IS_NATIVE" = "true" ]; then
+                echo "| \`$DEB_FILE\` | \`$IMG\` | FAIL (native target rc=$RC) |" >> "$GITHUB_STEP_SUMMARY"
+                echo "::error::Native install test failed for $DEB_FILE on $IMG"
+                exit 1
+              else
+                echo "| \`$DEB_FILE\` | \`$IMG\` | EXPECTED CROSS-RELEASE MISMATCH (use matching release .deb) |" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            done
+          done
+
+  release:
+    needs: [prepare, build-deb, cross-install-check]
     runs-on: ubuntu-latest
     permissions:
       contents: write

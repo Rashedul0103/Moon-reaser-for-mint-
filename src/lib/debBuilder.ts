@@ -657,7 +657,7 @@ export function generateRustDebBuildScript(project: DebProject): string {
     'if ! command -v cargo >/dev/null 2>&1; then',
     '  RUST_APT_PKGS="cargo rustc"',
     'fi',
-    'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y $RUST_APT_PKGS libgtk-3-dev libcairo2-dev libpoppler-glib-dev librsvg2-common pkg-config build-essential mupdf-tools qpdf sqlite3 libsecret-tools unzip poppler-utils djvulibre-bin p7zip-full speech-dispatcher curl rclone',
+    'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y $RUST_APT_PKGS dpkg-dev libgtk-3-dev libcairo2-dev libpoppler-glib-dev librsvg2-common pkg-config build-essential mupdf-tools qpdf sqlite3 libsecret-tools unzip poppler-utils djvulibre-bin p7zip-full speech-dispatcher curl rclone',
     'echo "Rust toolchain: $(rustc --version)"',
     '',
     'echo "2/4 Extracting Rust project files..."',
@@ -713,9 +713,32 @@ export function generateRustDebBuildScript(project: DebProject): string {
     .replace(/^Architecture: .*$/m, 'Architecture: ${ARCH}')
     .replace(/^Installed-Size: .*$/m, 'Installed-Size: ${INSTALLED_KB}');
 
+  lines.push('echo "Computing exact shared library dependencies with dpkg-shlibdeps..."');
+  lines.push('SHLIB_TMP="$(mktemp -d)"');
+  lines.push('mkdir -p "$SHLIB_TMP/debian"');
+  lines.push('cat << SHLIB_EOF > "$SHLIB_TMP/debian/control"');
+  lines.push('Source: ${PKG_NAME}');
+  lines.push('');
+  lines.push('Package: ${PKG_NAME}');
+  lines.push('Architecture: ${ARCH}');
+  lines.push('SHLIB_EOF');
+  lines.push('SHLIBS_OUT="$(cd "$SHLIB_TMP" && dpkg-shlibdeps -O "$PKG_DIR/usr/bin/${PKG_NAME}")"');
+  lines.push('rm -rf "$SHLIB_TMP"');
+  lines.push('SHLIBS_DEPS="$(printf \'%s\\n\' "$SHLIBS_OUT" | sed -n \'s/^shlibs:Depends=//p\')"');
+  lines.push('if [ -z "$SHLIBS_DEPS" ]; then');
+  lines.push('  echo "Error: dpkg-shlibdeps returned empty shlibs:Depends" >&2');
+  lines.push('  exit 1');
+  lines.push('fi');
+  lines.push('CLI_DEPS="' + project.metadata.depends.trim() + '"');
+  lines.push('if [ -n "$CLI_DEPS" ]; then');
+  lines.push('  FINAL_DEPS="${SHLIBS_DEPS}, ${CLI_DEPS}"');
+  lines.push('else');
+  lines.push('  FINAL_DEPS="${SHLIBS_DEPS}"');
+  lines.push('fi');
+  lines.push('echo "Resolved Depends: ${FINAL_DEPS}"');
   lines.push('INSTALLED_KB="$(du -sk "$PKG_DIR" | awk \'{print $1}\')"');
   lines.push('cat << MINTDEB_RUST_EOF > "$PKG_DIR/DEBIAN/control"');
-  lines.push(controlTemplate.trimEnd());
+  lines.push(controlTemplate.replace(/^Depends: .*$/m, 'Depends: ${FINAL_DEPS}').trimEnd());
   lines.push('MINTDEB_RUST_EOF');
   lines.push('');
 

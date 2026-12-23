@@ -2078,6 +2078,16 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
                   <label className="inline-flex items-center gap-1.5 cursor-pointer col-span-2">
                     <input
                       type="checkbox"
+                      checked={settings.pdfDehyphenate}
+                      onChange={(e) =>
+                        setSettings((s) => ({ ...s, pdfDehyphenate: e.target.checked }))
+                      }
+                    />
+                    De-hyphenate PDF Line Ends (Reflow)
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer col-span-2">
+                    <input
+                      type="checkbox"
                       checked={settings.enableTranslate}
                       onChange={(e) =>
                         setSettings((s) => ({ ...s, enableTranslate: e.target.checked }))
@@ -2093,7 +2103,7 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
                         setSettings((s) => ({ ...s, enableAi: e.target.checked }))
                       }
                     />
-                    AI Dictionary (opt-in · libsecret keyring)
+                    AI Dictionary (opt-in · HTTPS + libsecret keyring only)
                   </label>
                 </div>
 

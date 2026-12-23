@@ -153,6 +153,7 @@ pub struct ReaderSettings {
     pub status_show_eta: bool,
     pub reading_ruler: bool,
     pub pdf_reflow: bool,
+    pub pdf_dehyphenate: bool,
     pub pdf_auto_crop: bool,
     pub pdf_article_cols: i32,
     pub auto_scroll_speed: i32,
@@ -213,6 +214,7 @@ impl Default for ReaderSettings {
             status_show_eta: true,
             reading_ruler: false,
             pdf_reflow: false,
+            pdf_dehyphenate: true,
             pdf_auto_crop: false,
             pdf_article_cols: 0,
             auto_scroll_speed: 3,
@@ -429,17 +431,38 @@ pub fn content_fingerprint(path: &Path) -> String {
     format!("{:016x}-{:x}", h1, len)
 }
 
-// Secret-tool / libsecret GNOME/Mint keyring helpers with safe 0600 fallback
-// Cached so library saves never repeatedly fork subprocesses on low-end PCs.
+// Secret-tool / libsecret GNOME/Mint keyring helpers.
+// Never silently falls back to writing plaintext secrets to library.json.
+pub fn secret_service_running() -> bool {
+    let has_tool = Command::new("which")
+        .arg("secret-tool")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_tool {
+        return false;
+    }
+    if let Ok(out) = Command::new("dbus-send")
+        .args([
+            "--session",
+            "--print-reply",
+            "--dest=org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.NameHasOwner",
+            "string:org.freedesktop.secrets",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            return String::from_utf8_lossy(&out.stdout).contains("boolean true");
+        }
+    }
+    // Fallback probe if dbus-send is not installed: assume unavailable unless D-Bus session is live.
+    std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
+}
+
 pub fn keyring_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        Command::new("which")
-            .arg("secret-tool")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    })
+    secret_service_running()
 }
 
 fn secret_cache() -> &'static Mutex<HashMap<String, String>> {
@@ -447,37 +470,45 @@ fn secret_cache() -> &'static Mutex<HashMap<String, String>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn store_secret_in_keyring(key_name: &str, value: &str) -> bool {
-    if value.is_empty() || !keyring_available() {
-        return false;
+pub fn store_secret_in_keyring(key_name: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    if !secret_service_running() {
+        return Err("No Secret Service keyring is running (install libsecret-tools and start gnome-keyring-daemon). Secret was NOT saved to disk.".to_string());
     }
     if let Ok(cache) = secret_cache().lock() {
         if cache.get(key_name).map(|v| v.as_str()) == Some(value) {
-            return true;
+            return Ok(());
         }
     }
-    let Ok(mut child) = Command::new("secret-tool")
+    let mut child = Command::new("secret-tool")
         .args(["store", "--label", "Mint Moon Reader Credential", "service", "mint-moon-reader", "key", key_name])
         .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
-    else {
-        return false;
-    };
+        .map_err(|e| format!("Failed to launch secret-tool: {}", e))?;
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;
         let _ = stdin.write_all(value.as_bytes());
     }
-    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
-    if ok {
-        if let Ok(mut cache) = secret_cache().lock() {
-            cache.insert(key_name.to_string(), value.to_string());
-        }
+    let out = child.wait_with_output().map_err(|e| format!("Keyring store failed: {}", e))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Secret Service rejected the credential. Secret was NOT saved to disk.".to_string()
+        } else {
+            format!("Keyring error: {}. Secret was NOT saved to disk.", err)
+        });
     }
-    ok
+    if let Ok(mut cache) = secret_cache().lock() {
+        cache.insert(key_name.to_string(), value.to_string());
+    }
+    Ok(())
 }
 
 pub fn load_secret_from_keyring(key_name: &str) -> Option<String> {
-    if !keyring_available() {
+    if !secret_service_running() {
         return None;
     }
     let out = Command::new("secret-tool")
@@ -502,7 +533,7 @@ pub fn clear_secret_in_keyring(key_name: &str) {
     if let Ok(mut cache) = secret_cache().lock() {
         cache.remove(key_name);
     }
-    if !keyring_available() {
+    if !secret_service_running() {
         return;
     }
     let _ = Command::new("secret-tool")
@@ -518,9 +549,32 @@ pub fn ai_provider_endpoint_label(provider: &AiProviderConfig) -> String {
     match provider.kind.as_str() {
         "gemini" => "https://generativelanguage.googleapis.com/v1beta/models".to_string(),
         "anthropic" => "https://api.anthropic.com/v1/messages".to_string(),
-        "ollama" => "http://127.0.0.1:11434/api/chat (local)".to_string(),
+        "ollama" => "http://127.0.0.1:11434/api/chat".to_string(),
         _ => "https://api.openai.com/v1/chat/completions".to_string(),
     }
+}
+
+pub fn validate_ai_endpoint(provider: &AiProviderConfig) -> Result<String, String> {
+    let url = ai_provider_endpoint_label(provider);
+    let lo = url.to_ascii_lowercase();
+    if lo.starts_with("https://") {
+        return Ok(url);
+    }
+    let is_loopback_http = lo.starts_with("http://127.0.0.1:")
+        || lo.starts_with("http://127.0.0.1/")
+        || lo == "http://127.0.0.1"
+        || lo.starts_with("http://localhost:")
+        || lo.starts_with("http://localhost/")
+        || lo == "http://localhost"
+        || lo.starts_with("http://[::1]:")
+        || lo.starts_with("http://[::1]/");
+    if provider.kind == "ollama" && is_loopback_http {
+        return Ok(url);
+    }
+    Err(format!(
+        "Refusing insecure non-HTTPS endpoint: {}. Use https:// (or loopback http://127.0.0.1 for local Ollama).",
+        url
+    ))
 }
 
 fn dir_size_bytes(path: &Path) -> u64 {
@@ -603,17 +657,21 @@ impl LibraryStore {
         let target = dir.join("library.json");
         let tmp = dir.join("library.json.tmp");
 
-        // Move secrets to keyring when secret-tool works so disk JSON stays scrubbed
+        // Always scrub secrets from library.json on disk; never silently fall back to plaintext.
         let mut disk_copy = self.clone();
-        if self.settings.use_keyring && keyring_available() {
-            if !self.settings.webdav_pass.is_empty() && store_secret_in_keyring("webdav_pass", &self.settings.webdav_pass) {
-                disk_copy.settings.webdav_pass.clear();
+        if self.settings.use_keyring && secret_service_running() {
+            if !self.settings.webdav_pass.is_empty() {
+                let _ = store_secret_in_keyring("webdav_pass", &self.settings.webdav_pass);
             }
-            for prov in &mut disk_copy.settings.ai_providers {
-                if !prov.api_key.is_empty() && store_secret_in_keyring(&format!("ai_{}", prov.id), &prov.api_key) {
-                    prov.api_key.clear();
+            for prov in &disk_copy.settings.ai_providers {
+                if !prov.api_key.is_empty() {
+                    let _ = store_secret_in_keyring(&format!("ai_{}", prov.id), &prov.api_key);
                 }
             }
+        }
+        disk_copy.settings.webdav_pass.clear();
+        for prov in &mut disk_copy.settings.ai_providers {
+            prov.api_key.clear();
         }
 
         if let Ok(json) = serde_json::to_string(&disk_copy) {

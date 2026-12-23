@@ -57,7 +57,8 @@ struct ReflowInner {
     total_scroll_h: f64,
     layout_key: (i32, i32, i32, i32, i32, bool, bool, bool, String, String),
     content_gen: u64,
-    page_cache: Option<(u64, ImageSurface)>,
+    page_cache: Vec<(u64, usize, ImageSurface)>,
+    page_cache_dim: (i32, i32, i32),
     unsupported_notice: Option<String>,
     anim_offset: f64,
     anim_alpha: f64,
@@ -338,7 +339,8 @@ impl NativeReflowView {
             total_scroll_h: 0.0,
             layout_key: (0, 0, 0, 0, 0, false, false, false, String::new(), String::new()),
             content_gen: 0,
-            page_cache: None,
+            page_cache: Vec::new(),
+            page_cache_dim: (0, 0, 1),
             unsupported_notice: None,
             anim_offset: 0.0,
             anim_alpha: 1.0,
@@ -467,7 +469,7 @@ impl NativeReflowView {
         s.highlights.clear();
         s.search_term.clear();
         s.tts_sentence.clear();
-        s.page_cache = None;
+        s.page_cache.clear();
         s.unsupported_notice = None;
     }
 
@@ -511,7 +513,7 @@ impl NativeReflowView {
             s.search_term = search_term.to_string();
             s.layout_key.0 = -1;
             s.content_gen = s.content_gen.wrapping_add(1);
-            s.page_cache = None;
+            s.page_cache.clear();
             s.unsupported_notice = notice;
             self.apply_settings_inner(&mut s, settings);
             // Jump to saved char_offset on first paginate inside draw
@@ -542,6 +544,7 @@ impl NativeReflowView {
     }
 
     fn apply_settings_inner(&self, s: &mut ReflowInner, settings: &ReaderSettings) {
+        s.page_cache.clear();
         let (raw_bg, raw_fg) = resolve_theme_rgb(settings);
         s.bg_hex = apply_eye_care_hex(raw_bg, settings.brightness, settings.blue_light_filter);
         s.fg_hex = apply_eye_care_hex(raw_fg, settings.brightness, settings.blue_light_filter);
@@ -943,12 +946,13 @@ impl NativeReflowView {
         }
     }
 
-    fn page_cache_hash(s: &ReflowInner, iw: i32, ih: i32) -> u64 {
+    fn page_cache_hash(s: &ReflowInner, iw: i32, ih: i32, scale: i32) -> u64 {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
         let mut h = DefaultHasher::new();
         iw.hash(&mut h);
         ih.hash(&mut h);
+        scale.hash(&mut h);
         s.content_gen.hash(&mut h);
         s.current_page.hash(&mut h);
         (s.scroll_y.round() as i32).hash(&mut h);
@@ -1045,27 +1049,52 @@ impl NativeReflowView {
         let pango_ctx = da.pango_context();
         let margin = (s.margin_px as f64).min(vw * 0.22);
 
-        // Cache base background + Pango text in a Cairo ImageSurface so dragging,
-        // reading ruler motion, and highlight updates avoid re-running Pango layout.
+        // Byte-capped Cairo ImageSurface cache (max 16 MB, at most 2 surfaces: current + 1 neighbor).
+        // On HiDPI screens where a single surface exceeds the cap, we skip caching to keep RAM low.
+        const MAX_PAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+        let scale = da.scale_factor().max(1);
+        if s.page_cache_dim != (iw, ih, scale) {
+            s.page_cache.clear();
+            s.page_cache_dim = (iw, ih, scale);
+        }
         let is_animating = s.anim_offset.abs() > 0.2 || s.anim_alpha < 0.995;
         if is_animating {
             self.draw_background_and_text(&s, cr, &pango_ctx, vw, vh, margin);
         } else {
-            let key = Self::page_cache_hash(&s, iw, ih);
-            let cache_hit = s.page_cache.as_ref().map(|(k, _)| *k == key).unwrap_or(false);
-            if !cache_hit {
-                if let Ok(surf) = ImageSurface::create(Format::ARgb32, iw, ih) {
+            let sw = iw.saturating_mul(scale);
+            let sh = ih.saturating_mul(scale);
+            let est_bytes = (sw as usize)
+                .saturating_mul(sh as usize)
+                .saturating_mul(4);
+            let key = Self::page_cache_hash(&s, iw, ih, scale);
+            if est_bytes > MAX_PAGE_CACHE_BYTES || est_bytes == 0 {
+                self.draw_background_and_text(&s, cr, &pango_ctx, vw, vh, margin);
+            } else {
+                let hit_pos = s.page_cache.iter().position(|(k, _, _)| *k == key);
+                if let Some(pos) = hit_pos {
+                    let entry = s.page_cache.remove(pos);
+                    s.page_cache.push(entry);
+                } else if let Ok(surf) = ImageSurface::create(Format::ARgb32, sw, sh) {
+                    surf.set_device_scale(scale as f64, scale as f64);
                     if let Ok(scr) = Context::new(&surf) {
                         self.draw_background_and_text(&s, &scr, &pango_ctx, vw, vh, margin);
                     }
-                    s.page_cache = Some((key, surf));
+                    while s.page_cache.len() >= 2 {
+                        s.page_cache.remove(0);
+                    }
+                    let mut total_bytes: usize = s.page_cache.iter().map(|(_, b, _)| *b).sum();
+                    while !s.page_cache.is_empty() && total_bytes.saturating_add(est_bytes) > MAX_PAGE_CACHE_BYTES {
+                        let (_, evicted_b, _) = s.page_cache.remove(0);
+                        total_bytes = total_bytes.saturating_sub(evicted_b);
+                    }
+                    s.page_cache.push((key, est_bytes, surf));
                 }
-            }
-            if let Some((_, ref surf)) = s.page_cache {
-                let _ = cr.set_source_surface(surf, 0.0, 0.0);
-                let _ = cr.paint();
-            } else {
-                self.draw_background_and_text(&s, cr, &pango_ctx, vw, vh, margin);
+                if let Some((_, _, ref surf)) = s.page_cache.iter().rev().find(|(k, _, _)| *k == key) {
+                    let _ = cr.set_source_surface(surf, 0.0, 0.0);
+                    let _ = cr.paint();
+                } else {
+                    self.draw_background_and_text(&s, cr, &pango_ctx, vw, vh, margin);
+                }
             }
         }
 
@@ -1520,8 +1549,14 @@ impl NativeImageView {
             if let Ok(loaded) = rx.recv().await {
                 let path = loaded.image_path.clone();
                 on_loaded(loaded);
-                view_c.inner.borrow_mut().loading = false;
-                view_c.show_path(idx, total, path);
+                let still_here = {
+                    let mut st = view_c.inner.borrow_mut();
+                    st.loading = false;
+                    st.current_idx == idx
+                };
+                if still_here {
+                    view_c.show_path(idx, total, path);
+                }
             }
         });
     }

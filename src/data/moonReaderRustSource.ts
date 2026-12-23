@@ -36,7 +36,7 @@ use library::{
     clear_secret_in_keyring, content_fingerprint, default_tap_zones, keyring_available,
     now_millis, now_secs, prune_old_cache, quotes_dir, read_system_battery_label,
     resolve_theme_rgb, store_secret_in_keyring, validate_ai_endpoint, AiProviderConfig, BookEntry,
-    Bookmark, Highlight, InkStroke, LibraryStore, PdfShape, ReplaceRule, TtsRegexRule, THEMES,
+    Bookmark, Highlight, LibraryStore, PdfShape, ReplaceRule, TtsRegexRule, THEMES,
 };
 use native_image::NativeImageView;
 use native_pdf::NativePdfView;
@@ -833,7 +833,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
         info_body_scroll,
         info_body_lbl,
         info_note_box,
-        info_note_entry,
+        info_note_entry: info_note_entry.clone(),
         info_note_color_combo,
         info_ai_cfg_btn: info_ai_cfg_btn.clone(),
         options_btn: options_btn.clone(),
@@ -2616,7 +2616,7 @@ fn refresh_shelf(state: &Rc<RefCell<AppState>>) {
                     gtk::DialogFlags::MODAL,
                     gtk::MessageType::Question,
                     gtk::ButtonsType::None,
-                    &format!("Remove \"{}\" from your shelf?", btitle),
+                    &format!("Remove \\"{}\\" from your shelf?", btitle),
                 );
                 dlg.set_secondary_text(Some("Your local ebook file will not be deleted, but saved progress and highlights for this entry will be removed."));
                 dlg.add_buttons(&[("Cancel", gtk::ResponseType::Cancel), ("Remove", gtk::ResponseType::Yes)]);
@@ -3306,16 +3306,18 @@ fn load_chapter_at(
             evict_distant_pdf_pages(&mut s.chapters, idx, 8);
         }
 
-        match &s.chapters[idx].content {
+        let content_snap = s.chapters[idx].content.clone();
+        let tot = s.chapters.len();
+        match content_snap {
             ChapterContent::HtmlInline { html, .. } => {
                 s.current_chapter_chars = html.len();
                 s.active_engine = ActiveEngine::NativeReflow;
                 s.reader_stack.set_visible_child_name("native_reflow");
-                s.native_reflow.load_html(idx, html, init_off, &s.store.settings, hls, &s.search_term);
+                s.native_reflow.load_html(idx, &html, init_off, &s.store.settings, hls, &s.search_term);
                 None
             }
             ChapterContent::HtmlFile { path, .. } => {
-                let raw = fs::read_to_string(path).unwrap_or_default();
+                let raw = fs::read_to_string(&path).unwrap_or_default();
                 s.current_chapter_chars = raw.len();
                 s.active_engine = ActiveEngine::NativeReflow;
                 s.reader_stack.set_visible_child_name("native_reflow");
@@ -3326,18 +3328,18 @@ fn load_chapter_at(
                 s.active_engine = ActiveEngine::NativeImage;
                 s.reader_stack.set_visible_child_name("native_image");
                 s.native_image.apply_settings(&s.store.settings, s.image_zoom);
-                s.native_image.show_path(idx, s.chapters.len(), p.clone());
+                s.native_image.show_path(idx, tot, p);
                 s.current_page = idx + 1;
-                s.total_pages = s.chapters.len().max(1);
+                s.total_pages = tot.max(1);
                 None
             }
             ChapterContent::LazyImage(img) if img.loaded => {
                 s.active_engine = ActiveEngine::NativeImage;
                 s.reader_stack.set_visible_child_name("native_image");
                 s.native_image.apply_settings(&s.store.settings, s.image_zoom);
-                s.native_image.show_path(idx, s.chapters.len(), img.image_path.clone());
+                s.native_image.show_path(idx, tot, img.image_path);
                 s.current_page = idx + 1;
-                s.total_pages = s.chapters.len().max(1);
+                s.total_pages = tot.max(1);
                 None
             }
             ChapterContent::LazyImage(img) => {
@@ -3667,7 +3669,7 @@ fn open_inline_note_bubble(state: &Rc<RefCell<AppState>>) {
         s.info_note_entry.set_text("");
         sel.text.chars().take(42).collect::<String>()
     };
-    show_info_bubble(state, &format!("Note · \"{}\"", excerpt), "", true, false);
+    show_info_bubble(state, &format!("Note · \\"{}\\"", excerpt), "", true, false);
 }
 
 fn save_inline_note_bubble(state: &Rc<RefCell<AppState>>) {
@@ -3781,7 +3783,7 @@ fn lookup_selected_word(state: &Rc<RefCell<AppState>>) {
         (w, s.store.settings.stardict_dir.clone())
     };
     let first = word.split_whitespace().next().unwrap_or(&word);
-    let clean = first.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'');
+    let clean = first.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '\\'');
     if clean.is_empty() { return; }
 
     if let Some((dict_name, def)) = lookup_stardict_offline(clean, &sd_dir) {

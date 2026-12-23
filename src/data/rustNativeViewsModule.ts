@@ -1218,8 +1218,8 @@ impl NativeReflowView {
                         let idx = (ratio * chars.len() as f64).floor() as usize;
                         let mut a = idx.min(chars.len() - 1);
                         let mut b = a;
-                        while a > 0 && (chars[a - 1].is_alphanumeric() || chars[a - 1] == '\'' || chars[a - 1] == '-') { a -= 1; }
-                        while b + 1 < chars.len() && (chars[b + 1].is_alphanumeric() || chars[b + 1] == '\'' || chars[b + 1] == '-') { b += 1; }
+                        while a > 0 && (chars[a - 1].is_alphanumeric() || chars[a - 1] == '\\'' || chars[a - 1] == '-') { a -= 1; }
+                        while b + 1 < chars.len() && (chars[b + 1].is_alphanumeric() || chars[b + 1] == '\\'' || chars[b + 1] == '-') { b += 1; }
                         let raw_word: String = chars[a..=b].iter().collect();
                         let word = raw_word.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
                         if !word.is_empty() {

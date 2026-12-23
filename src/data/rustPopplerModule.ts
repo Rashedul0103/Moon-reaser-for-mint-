@@ -1069,7 +1069,8 @@ impl NativePdfView {
         let id = glib::timeout_add_local(std::time::Duration::from_millis(28), move || {
             let items: Vec<WorkerResp> = {
                 let s = inner_c.borrow();
-                s.resp_queue.lock().unwrap().drain(..).collect()
+                let drained = s.resp_queue.lock().unwrap().drain(..).collect();
+                drained
             };
             let mut need_draw = false;
             let mut open_cb_payload = None;

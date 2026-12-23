@@ -134,12 +134,66 @@ jobs:
       - name: Compile Rust binary & package .deb
         run: ./build-mint-moon-reader-rs.sh
 
+      - name: Verify zero WebKit/Soup/JavaScriptCore leftovers
+        run: |
+          BIN="mint-moon-reader-rs-src/target/release/mint-moon-reader-rs"
+          echo "=== cargo tree check ==="
+          if (cd mint-moon-reader-rs-src && cargo tree) | grep -iE 'webkit|soup|javascriptcore'; then
+            echo "::error::Found forbidden WebKit/Soup/JavaScriptCore dependency in cargo tree!"
+            exit 1
+          fi
+          echo "cargo tree: CLEAN (no webkit/soup/javascriptcore)"
+          echo "=== ldd check ==="
+          if ldd "$BIN" | grep -iE 'webkit|soup|javascriptcore'; then
+            echo "::error::Found forbidden WebKit/Soup/JavaScriptCore library linked in binary!"
+            exit 1
+          fi
+          echo "ldd: CLEAN (no webkit/soup/javascriptcore)"
+          ls -lh "$BIN"
+
+      - name: Run cargo clippy
+        run: |
+          {
+            echo "## Clippy (${{ matrix.target }})"
+            echo '```text'
+            (cd mint-moon-reader-rs-src && cargo clippy --all-targets 2>&1) || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke test under xvfb & record peak memory
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xvfb xauth time
+          BIN="mint-moon-reader-rs-src/target/release/mint-moon-reader-rs"
+          set +e
+          xvfb-run -a /usr/bin/time -v timeout --preserve-status 6s "$BIN" >/tmp/xvfb-stdout.log 2>/tmp/xvfb-time.log
+          RC=$?
+          set -e
+          echo "Smoke test exit code: $RC (124/143 expected after 6s timeout)"
+          cat /tmp/xvfb-time.log
+          {
+            echo "## Smoke Test & Peak RSS (${{ matrix.target }})"
+            echo "- Exit code: \`$RC\` (124/143 = stayed alive for full 6s)"
+            echo "- Peak RSS: \`$(grep -i 'Maximum resident set size' /tmp/xvfb-time.log | xargs || echo 'n/a')\`"
+            echo "- Elapsed: \`$(grep -i 'Elapsed (wall clock)' /tmp/xvfb-time.log | xargs || echo 'n/a')\`"
+            echo "- Binary size: \`$(du -h "$BIN" | cut -f1)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$RC" -ne 0 ] && [ "$RC" -ne 124 ] && [ "$RC" -ne 143 ]; then
+            echo "::error::App crashed during xvfb smoke test (exit $RC)"
+            cat /tmp/xvfb-stdout.log || true
+            exit 1
+          fi
+
       - name: Rename & inspect built .deb archive
         run: |
           ARCH="$(dpkg --print-architecture)"
           OUT_DEB="mint-moon-reader-rs_${BUILD_VERSION}_${{ matrix.target }}_${ARCH}.deb"
           mv mint-moon-reader-rs_*.deb "$OUT_DEB"
           dpkg -I "$OUT_DEB"
+          if dpkg-deb -f "$OUT_DEB" Depends | grep -iq 'webkit'; then
+            echo "::error::Found webkit in .deb Depends!"
+            exit 1
+          fi
+          echo "DEBIAN/control Depends: CLEAN (no webkit)"
           dpkg -c "$OUT_DEB" | head -n 40
 
       - name: Upload .deb artifact

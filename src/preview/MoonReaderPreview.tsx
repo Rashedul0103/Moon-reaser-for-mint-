@@ -493,14 +493,22 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
       mode === 'dict'
         ? `Offline StarDict lookup preview for “${cleanWord}”. On Linux Mint this queries /usr/share/stardict/dic directly beside the word and falls back to GoldenDict or Wiktionary.`
         : mode === 'translate'
-        ? `Inline translation preview for “${sel.text.slice(0, 64)}${sel.text.length > 64 ? '…' : ''}”. Displays right here beside your passage without opening a blocking dialog.`
-        : `Contextual explanation preview for “${sel.text.slice(0, 56)}${sel.text.length > 56 ? '…' : ''}”. Streams into this floating bubble from your configured StarDict, Ollama, Gemini, or OpenAI endpoint.`;
+        ? settings.enableTranslate
+          ? `Inline translation preview for “${sel.text.slice(0, 64)}${sel.text.length > 64 ? '…' : ''}”. Sends selected text to https://translate.googleapis.com/translate_a/single and renders beside your passage.`
+          : 'Online Translate is off by default for privacy. Enable it in Aa Options to send selected text to https://translate.googleapis.com/translate_a/single.'
+        : settings.enableAi
+        ? `Contextual explanation preview for “${sel.text.slice(0, 56)}${sel.text.length > 56 ? '…' : ''}”. Sends text to your configured endpoint (API keys stored in libsecret keyring when available).`
+        : 'AI Dictionary is off by default for privacy. Enable it in Aa Options to send selected text to your configured endpoint (API keys stored in libsecret keyring when available).';
     const title =
       mode === 'dict'
         ? `Dictionary · ${cleanWord}`
         : mode === 'translate'
-        ? 'Translate (EN)'
-        : 'Ask AI';
+        ? settings.enableTranslate
+          ? 'Translate (EN)'
+          : 'Online Translate Disabled (Opt-in)'
+        : settings.enableAi
+        ? 'Ask AI'
+        : 'Ask AI Disabled (Opt-in)';
     setInfoCard({
       title,
       body,
@@ -510,7 +518,7 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
       containerW: sel.containerW,
       containerH: sel.containerH,
       subject: sel.text,
-      showAiCfg: mode === 'ai',
+      showAiCfg: mode === 'ai' || (mode === 'translate' && !settings.enableTranslate),
     });
     setSelection(null);
     setNoteDraftOpen(false);
@@ -2066,6 +2074,26 @@ export const MoonReaderPreview: React.FC<MoonReaderPreviewProps> = ({
                       }
                     />
                     Reading Ruler
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer col-span-2">
+                    <input
+                      type="checkbox"
+                      checked={settings.enableTranslate}
+                      onChange={(e) =>
+                        setSettings((s) => ({ ...s, enableTranslate: e.target.checked }))
+                      }
+                    />
+                    Online Translate (opt-in · translate.googleapis.com)
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer col-span-2">
+                    <input
+                      type="checkbox"
+                      checked={settings.enableAi}
+                      onChange={(e) =>
+                        setSettings((s) => ({ ...s, enableAi: e.target.checked }))
+                      }
+                    />
+                    AI Dictionary (opt-in · libsecret keyring)
                   </label>
                 </div>
 

@@ -98,6 +98,8 @@ export interface PreviewSettings {
   dualPageSpread: boolean;
   dropCaps: boolean;
   readingRuler: boolean;
+  enableTranslate: boolean;
+  enableAi: boolean;
   pdfArticleCols: 0 | 2 | 3;
   tapZones: TapZoneAction[];
   showTitleInStatus: boolean;
@@ -126,6 +128,8 @@ export const DEFAULT_PREVIEW_SETTINGS: PreviewSettings = {
   dualPageSpread: false,
   dropCaps: true,
   readingRuler: false,
+  enableTranslate: false,
+  enableAi: false,
   pdfArticleCols: 0,
   tapZones: [...DEFAULT_TAP_ZONES],
   showTitleInStatus: true,

@@ -56,6 +56,9 @@ struct ReflowInner {
     scroll_y: f64,
     total_scroll_h: f64,
     layout_key: (i32, i32, i32, i32, i32, bool, bool, bool, String, String),
+    content_gen: u64,
+    page_cache: Option<(u64, ImageSurface)>,
+    unsupported_notice: Option<String>,
     anim_offset: f64,
     anim_alpha: f64,
     anim_timer: Option<glib::SourceId>,
@@ -334,6 +337,9 @@ impl NativeReflowView {
             scroll_y: 0.0,
             total_scroll_h: 0.0,
             layout_key: (0, 0, 0, 0, 0, false, false, false, String::new(), String::new()),
+            content_gen: 0,
+            page_cache: None,
+            unsupported_notice: None,
             anim_offset: 0.0,
             anim_alpha: 1.0,
             anim_timer: None,
@@ -461,10 +467,38 @@ impl NativeReflowView {
         s.highlights.clear();
         s.search_term.clear();
         s.tts_sentence.clear();
+        s.page_cache = None;
+        s.unsupported_notice = None;
     }
 
     pub fn load_html(&self, chapter_idx: usize, raw_html: &str, init_char_offset: usize, settings: &ReaderSettings, highlights: Vec<Highlight>, search_term: &str) {
-        let (blocks, plain) = html_to_blocks(raw_html);
+        let lo = raw_html.to_ascii_lowercase();
+        let mut limited: Vec<&str> = Vec::new();
+        if lo.contains("<math") { limited.push("MathML"); }
+        if lo.contains("<table") { limited.push("complex tables"); }
+        if lo.contains("<svg") { limited.push("inline SVG"); }
+        if lo.contains("pre-paginated") || lo.contains("rendition:layout") { limited.push("fixed-layout EPUB"); }
+
+        let (mut blocks, mut plain) = html_to_blocks(raw_html);
+        let notice = if plain.trim().is_empty() {
+            let msg = if !limited.is_empty() {
+                format!("This section uses {} which cannot be rendered natively in this zero-WebKit build.", limited.join(", "))
+            } else {
+                "This section has no extractable text to display natively (it may contain only images, complex layout, or scanned pages).".to_string()
+            };
+            blocks = vec![TextBlock {
+                text: msg.clone(),
+                kind: BlockKind::Paragraph,
+                char_start: 0,
+                char_end: msg.len(),
+            }];
+            plain = msg;
+            Some("Native display notice: non-text / rich layout content".to_string())
+        } else if !limited.is_empty() {
+            Some(format!("Simplified native display: {} may not render faithfully.", limited.join(", ")))
+        } else {
+            None
+        };
         {
             let mut s = self.inner.borrow_mut();
             s.chapter_idx = chapter_idx;
@@ -476,6 +510,9 @@ impl NativeReflowView {
             s.highlights = highlights;
             s.search_term = search_term.to_string();
             s.layout_key.0 = -1;
+            s.content_gen = s.content_gen.wrapping_add(1);
+            s.page_cache = None;
+            s.unsupported_notice = notice;
             self.apply_settings_inner(&mut s, settings);
             // Jump to saved char_offset on first paginate inside draw
             if init_char_offset > 0 {
@@ -755,7 +792,7 @@ impl NativeReflowView {
         s.current_page = s.current_page.min(s.pages.len().saturating_sub(1));
     }
 
-    fn draw_page_slice(&self, s: &ReflowInner, cr: &Context, pango_ctx: &pango::Context, page: &PageSlice, origin_x: f64, col_w: f64, y_shift: f64) {
+    fn draw_page_slice(&self, s: &ReflowInner, cr: &Context, pango_ctx: &pango::Context, page: &PageSlice, origin_x: f64, col_w: f64, y_shift: f64, draw_text: bool, draw_overlays: bool) {
         let (fr, fg, fb) = parse_hex_rgb(&s.fg_hex);
         let q_lo = s.search_term.to_ascii_lowercase();
         let tts = s.tts_sentence.trim();
@@ -764,7 +801,7 @@ impl NativeReflowView {
             let py = ln.y + y_shift;
             if py < -60.0 || py > s.area.allocated_height() as f64 + 60.0 { continue; }
             let desc = line_font_desc(&s.font_family, s.font_size, ln.kind);
-            if ln.kind == BlockKind::Quote {
+            if draw_text && ln.kind == BlockKind::Quote {
                 cr.set_source_rgba(fr, fg, fb, 0.35);
                 cr.rectangle(origin_x + 4.0, py + 2.0, 3.0, ln.height - 4.0);
                 let _ = cr.fill();
@@ -775,12 +812,116 @@ impl NativeReflowView {
             layout.set_text(&ln.text);
             let txt_w = (layout.pixel_size().0 as f64).max(16.0).min((col_w - ln.x).max(16.0));
 
-            let span_x_for = |ls_raw: usize, le_raw: usize| -> (f64, f64) {
-                let ls = snap_byte_boundary(&ln.text, ls_raw);
-                let le = snap_byte_boundary(&ln.text, le_raw).max(ls);
+            if draw_overlays {
+                let span_x_for = |ls_raw: usize, le_raw: usize| -> (f64, f64) {
+                    let ls = snap_byte_boundary(&ln.text, ls_raw);
+                    let le = snap_byte_boundary(&ln.text, le_raw).max(ls);
+                    if ln.is_drop_cap && !ln.text.is_empty() {
+                        if let Some(first_ch) = ln.text.chars().next() {
+                            let fc_len = first_ch.len_utf8();
+                            let mut dc_desc = desc.clone();
+                            dc_desc.set_size(((s.font_size + 12) * pango::SCALE).max(12 * pango::SCALE));
+                            dc_desc.set_weight(pango::Weight::Bold);
+                            let dc_layout = Layout::new(pango_ctx);
+                            dc_layout.set_font_description(Some(&dc_desc));
+                            dc_layout.set_text(&first_ch.to_string());
+                            let dc_w = dc_layout.pixel_size().0 as f64;
+                            let rest = &ln.text[fc_len..];
+                            let x0 = if ls < fc_len {
+                                0.0
+                            } else {
+                                dc_w + 4.0 + byte_span_to_x(pango_ctx, &desc, rest, ls - fc_len, ls - fc_len).0
+                            };
+                            let x1 = if le <= fc_len {
+                                dc_w
+                            } else {
+                                dc_w + 4.0 + byte_span_to_x(pango_ctx, &desc, rest, le - fc_len, le - fc_len).1
+                            };
+                            return (origin_x + ln.x + x0, origin_x + ln.x + x1.max(x0 + 4.0));
+                        }
+                    }
+                    let (x0, x1) = byte_span_to_x(pango_ctx, &desc, &ln.text, ls, le);
+                    (origin_x + ln.x + x0, origin_x + ln.x + x1)
+                };
+
+                // Render ALL overlapping highlights with exact mid-line byte-offset spans
+                let mut drew_hl = false;
+                for h in s.highlights.iter().filter(|h| h.chapter == s.chapter_idx && (h.end_char.max(0) as usize) > ln.char_start && (h.start_char.max(0) as usize) < ln.char_end) {
+                    drew_hl = true;
+                    let ls = (h.start_char.max(0) as usize).saturating_sub(ln.char_start).min(ln.text.len());
+                    let le = (h.end_char.max(0) as usize).saturating_sub(ln.char_start).min(ln.text.len());
+                    let (hx0, hx1) = span_x_for(ls, le);
+                    let hw = (hx1 - hx0).max(4.0).min((origin_x + col_w - hx0).max(4.0));
+                    let end_x = hx0 + hw;
+                    let (hr, hg, hb, ha) = match h.color.as_str() {
+                        "green" => (0.29, 0.87, 0.50, 0.36),
+                        "blue" => (0.22, 0.74, 0.97, 0.36),
+                        "pink" => (0.96, 0.45, 0.71, 0.36),
+                        "purple" => (0.75, 0.52, 0.99, 0.36),
+                        _ => (0.99, 0.87, 0.27, 0.40),
+                    };
+                    match h.style.as_str() {
+                        "underline" => {
+                            cr.set_source_rgba(hr, hg, hb, 0.92);
+                            cr.set_line_width(2.0);
+                            cr.move_to(hx0, py + ln.height - 3.0);
+                            cr.line_to(end_x, py + ln.height - 3.0);
+                            let _ = cr.stroke();
+                        }
+                        "wavy" => {
+                            cr.set_source_rgba(hr, hg, hb, 0.92);
+                            cr.set_line_width(1.6);
+                            let wy = py + ln.height - 3.0;
+                            let mut wx = hx0;
+                            cr.move_to(wx, wy);
+                            let mut up = true;
+                            while wx < end_x {
+                                wx = (wx + 4.0).min(end_x);
+                                cr.line_to(wx, if up { wy - 2.0 } else { wy + 1.5 });
+                                up = !up;
+                            }
+                            let _ = cr.stroke();
+                        }
+                        "strike" => {
+                            cr.set_source_rgba(hr, hg, hb, 0.92);
+                            cr.set_line_width(2.0);
+                            cr.move_to(hx0, py + ln.height * 0.52);
+                            cr.line_to(end_x, py + ln.height * 0.52);
+                            let _ = cr.stroke();
+                        }
+                        _ => {
+                            cr.set_source_rgba(hr, hg, hb, ha);
+                            cr.rectangle(hx0 - 1.0, py, hw + 2.0, ln.height - 2.0);
+                            let _ = cr.fill();
+                        }
+                    }
+                }
+                if !q_lo.is_empty() {
+                    let ln_lo = ln.text.to_ascii_lowercase();
+                    let mut search_from = 0usize;
+                    while let Some(rel) = ln_lo[search_from..].find(&q_lo) {
+                        let s_b = search_from + rel;
+                        let e_b = (s_b + q_lo.len()).min(ln.text.len());
+                        let (sx0, sx1) = span_x_for(s_b, e_b);
+                        cr.set_source_rgba(0.98, 0.80, 0.08, 0.45);
+                        cr.rectangle(sx0 - 1.0, py, (sx1 - sx0).max(4.0) + 2.0, ln.height - 2.0);
+                        let _ = cr.fill();
+                        search_from = e_b.max(s_b + 1);
+                    }
+                } else if !drew_hl && !tts.is_empty() && tts.contains(ln.text.trim()) && ln.text.trim().len() > 8 {
+                    cr.set_source_rgba(0.22, 0.74, 0.97, 0.28);
+                    cr.rectangle(origin_x + ln.x - 2.0, py, txt_w + 4.0, ln.height - 2.0);
+                    let _ = cr.fill();
+                }
+            }
+
+            if draw_text {
+                let _ = ln.block_idx;
+                cr.set_source_rgba(fr, fg, fb, s.anim_alpha);
                 if ln.is_drop_cap && !ln.text.is_empty() {
-                    if let Some(first_ch) = ln.text.chars().next() {
-                        let fc_len = first_ch.len_utf8();
+                    let mut chars = ln.text.chars();
+                    if let Some(first_ch) = chars.next() {
+                        let rest: String = chars.collect();
                         let mut dc_desc = desc.clone();
                         dc_desc.set_size(((s.font_size + 12) * pango::SCALE).max(12 * pango::SCALE));
                         dc_desc.set_weight(pango::Weight::Bold);
@@ -788,124 +929,46 @@ impl NativeReflowView {
                         dc_layout.set_font_description(Some(&dc_desc));
                         dc_layout.set_text(&first_ch.to_string());
                         let dc_w = dc_layout.pixel_size().0 as f64;
-                        let rest = &ln.text[fc_len..];
-                        let x0 = if ls < fc_len {
-                            0.0
-                        } else {
-                            dc_w + 4.0 + byte_span_to_x(pango_ctx, &desc, rest, ls - fc_len, ls - fc_len).0
-                        };
-                        let x1 = if le <= fc_len {
-                            dc_w
-                        } else {
-                            dc_w + 4.0 + byte_span_to_x(pango_ctx, &desc, rest, le - fc_len, le - fc_len).1
-                        };
-                        return (origin_x + ln.x + x0, origin_x + ln.x + x1.max(x0 + 4.0));
+                        cr.move_to(origin_x + ln.x + s.anim_offset, py - 8.0);
+                        pangocairo::functions::show_layout(cr, &dc_layout);
+                        layout.set_text(&rest);
+                        cr.move_to(origin_x + ln.x + dc_w + 4.0 + s.anim_offset, py);
+                        pangocairo::functions::show_layout(cr, &layout);
                     }
-                }
-                let (x0, x1) = byte_span_to_x(pango_ctx, &desc, &ln.text, ls, le);
-                (origin_x + ln.x + x0, origin_x + ln.x + x1)
-            };
-
-            // Render ALL overlapping highlights with exact mid-line byte-offset spans
-            let mut drew_hl = false;
-            for h in s.highlights.iter().filter(|h| h.chapter == s.chapter_idx && (h.end_char.max(0) as usize) > ln.char_start && (h.start_char.max(0) as usize) < ln.char_end) {
-                drew_hl = true;
-                let ls = (h.start_char.max(0) as usize).saturating_sub(ln.char_start).min(ln.text.len());
-                let le = (h.end_char.max(0) as usize).saturating_sub(ln.char_start).min(ln.text.len());
-                let (hx0, hx1) = span_x_for(ls, le);
-                let hw = (hx1 - hx0).max(4.0).min((origin_x + col_w - hx0).max(4.0));
-                let end_x = hx0 + hw;
-                let (hr, hg, hb, ha) = match h.color.as_str() {
-                    "green" => (0.29, 0.87, 0.50, 0.36),
-                    "blue" => (0.22, 0.74, 0.97, 0.36),
-                    "pink" => (0.96, 0.45, 0.71, 0.36),
-                    "purple" => (0.75, 0.52, 0.99, 0.36),
-                    _ => (0.99, 0.87, 0.27, 0.40),
-                };
-                match h.style.as_str() {
-                    "underline" => {
-                        cr.set_source_rgba(hr, hg, hb, 0.92);
-                        cr.set_line_width(2.0);
-                        cr.move_to(hx0, py + ln.height - 3.0);
-                        cr.line_to(end_x, py + ln.height - 3.0);
-                        let _ = cr.stroke();
-                    }
-                    "wavy" => {
-                        cr.set_source_rgba(hr, hg, hb, 0.92);
-                        cr.set_line_width(1.6);
-                        let wy = py + ln.height - 3.0;
-                        let mut wx = hx0;
-                        cr.move_to(wx, wy);
-                        let mut up = true;
-                        while wx < end_x {
-                            wx = (wx + 4.0).min(end_x);
-                            cr.line_to(wx, if up { wy - 2.0 } else { wy + 1.5 });
-                            up = !up;
-                        }
-                        let _ = cr.stroke();
-                    }
-                    "strike" => {
-                        cr.set_source_rgba(hr, hg, hb, 0.92);
-                        cr.set_line_width(2.0);
-                        cr.move_to(hx0, py + ln.height * 0.52);
-                        cr.line_to(end_x, py + ln.height * 0.52);
-                        let _ = cr.stroke();
-                    }
-                    _ => {
-                        cr.set_source_rgba(hr, hg, hb, ha);
-                        cr.rectangle(hx0 - 1.0, py, hw + 2.0, ln.height - 2.0);
-                        let _ = cr.fill();
-                    }
-                }
-            }
-            if !q_lo.is_empty() {
-                let ln_lo = ln.text.to_ascii_lowercase();
-                let mut search_from = 0usize;
-                while let Some(rel) = ln_lo[search_from..].find(&q_lo) {
-                    let s_b = search_from + rel;
-                    let e_b = (s_b + q_lo.len()).min(ln.text.len());
-                    let (sx0, sx1) = span_x_for(s_b, e_b);
-                    cr.set_source_rgba(0.98, 0.80, 0.08, 0.45);
-                    cr.rectangle(sx0 - 1.0, py, (sx1 - sx0).max(4.0) + 2.0, ln.height - 2.0);
-                    let _ = cr.fill();
-                    search_from = e_b.max(s_b + 1);
-                }
-            } else if !drew_hl && !tts.is_empty() && tts.contains(ln.text.trim()) && ln.text.trim().len() > 8 {
-                cr.set_source_rgba(0.22, 0.74, 0.97, 0.28);
-                cr.rectangle(origin_x + ln.x - 2.0, py, txt_w + 4.0, ln.height - 2.0);
-                let _ = cr.fill();
-            }
-
-            let _ = ln.block_idx;
-            cr.set_source_rgba(fr, fg, fb, s.anim_alpha);
-            if ln.is_drop_cap && !ln.text.is_empty() {
-                let mut chars = ln.text.chars();
-                if let Some(first_ch) = chars.next() {
-                    let rest: String = chars.collect();
-                    let mut dc_desc = desc.clone();
-                    dc_desc.set_size(((s.font_size + 12) * pango::SCALE).max(12 * pango::SCALE));
-                    dc_desc.set_weight(pango::Weight::Bold);
-                    let dc_layout = Layout::new(pango_ctx);
-                    dc_layout.set_font_description(Some(&dc_desc));
-                    dc_layout.set_text(&first_ch.to_string());
-                    let dc_w = dc_layout.pixel_size().0 as f64;
-                    cr.move_to(origin_x + ln.x + s.anim_offset, py - 8.0);
-                    pangocairo::functions::show_layout(cr, &dc_layout);
-                    layout.set_text(&rest);
-                    cr.move_to(origin_x + ln.x + dc_w + 4.0 + s.anim_offset, py);
+                } else {
+                    cr.move_to(origin_x + ln.x + s.anim_offset, py);
                     pangocairo::functions::show_layout(cr, &layout);
                 }
-            } else {
-                cr.move_to(origin_x + ln.x + s.anim_offset, py);
-                pangocairo::functions::show_layout(cr, &layout);
             }
         }
     }
 
-    fn draw(&self, da: &gtk::DrawingArea, cr: &Context) {
-        let vw = da.allocated_width().max(1) as f64;
-        let vh = da.allocated_height().max(1) as f64;
-        let mut s = self.inner.borrow_mut();
+    fn page_cache_hash(s: &ReflowInner, iw: i32, ih: i32) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        iw.hash(&mut h);
+        ih.hash(&mut h);
+        s.content_gen.hash(&mut h);
+        s.current_page.hash(&mut h);
+        (s.scroll_y.round() as i32).hash(&mut h);
+        s.paginated.hash(&mut h);
+        s.dual_page.hash(&mut h);
+        s.font_family.hash(&mut h);
+        s.font_size.hash(&mut h);
+        s.line_spacing.hash(&mut h);
+        s.paragraph_spacing.hash(&mut h);
+        s.margin_px.hash(&mut h);
+        s.justify.hash(&mut h);
+        s.drop_caps.hash(&mut h);
+        s.first_line_indent.hash(&mut h);
+        s.bg_hex.hash(&mut h);
+        s.fg_hex.hash(&mut h);
+        s.bg_texture.hash(&mut h);
+        h.finish()
+    }
+
+    fn draw_background_and_text(&self, s: &ReflowInner, cr: &Context, pango_ctx: &pango::Context, vw: f64, vh: f64, margin: f64) {
         let (br, bg, bb) = parse_hex_rgb(&s.bg_hex);
         cr.set_source_rgb(br, bg, bb);
         let _ = cr.paint();
@@ -925,30 +988,102 @@ impl NativeReflowView {
             }
         }
 
-        if s.blocks.is_empty() { return; }
-        self.repaginate(&mut s, vw, vh);
-        let pango_ctx = da.pango_context();
-        let margin = (s.margin_px as f64).min(vw * 0.22);
-
         if s.paginated && s.dual_page {
             let col_w = ((vw - margin * 3.0) * 0.5).max(160.0);
             if let Some(p1) = s.pages.get(s.current_page) {
-                self.draw_page_slice(&s, cr, &pango_ctx, p1, margin, col_w, 0.0);
+                self.draw_page_slice(s, cr, pango_ctx, p1, margin, col_w, 0.0, true, false);
             }
-            // Spine shadow
             let (fr, fg, fb) = parse_hex_rgb(&s.fg_hex);
             cr.set_source_rgba(fr, fg, fb, 0.14);
             cr.rectangle(vw * 0.5 - 0.5, 24.0, 1.0, (vh - 48.0).max(10.0));
             let _ = cr.fill();
             if let Some(p2) = s.pages.get(s.current_page + 1) {
-                self.draw_page_slice(&s, cr, &pango_ctx, p2, vw * 0.5 + margin * 0.5, col_w, 0.0);
+                self.draw_page_slice(s, cr, pango_ctx, p2, vw * 0.5 + margin * 0.5, col_w, 0.0, true, false);
             }
         } else {
             let col_w = (vw - margin * 2.0).max(180.0).min(880.0);
             let origin_x = (vw - col_w) * 0.5;
             let y_shift = if s.paginated { 0.0 } else { -s.scroll_y };
             if let Some(p) = s.pages.get(if s.paginated { s.current_page } else { 0 }) {
-                self.draw_page_slice(&s, cr, &pango_ctx, p, origin_x, col_w, y_shift);
+                self.draw_page_slice(s, cr, pango_ctx, p, origin_x, col_w, y_shift, true, false);
+            }
+        }
+
+        if let Some(ref msg) = s.unsupported_notice {
+            cr.set_source_rgba(0.96, 0.78, 0.18, 0.18);
+            cr.rectangle(margin, 8.0, (vw - margin * 2.0).max(120.0), 24.0);
+            let _ = cr.fill();
+            cr.set_source_rgba(0.70, 0.45, 0.02, 0.85);
+            cr.set_line_width(1.0);
+            cr.rectangle(margin, 8.0, (vw - margin * 2.0).max(120.0), 24.0);
+            let _ = cr.stroke();
+            let notice_layout = Layout::new(pango_ctx);
+            let mut nd = FontDescription::from_string("Sans 9");
+            nd.set_weight(pango::Weight::Medium);
+            notice_layout.set_font_description(Some(&nd));
+            notice_layout.set_text(msg);
+            cr.set_source_rgba(0.55, 0.34, 0.02, 0.96);
+            cr.move_to(margin + 8.0, 12.0);
+            pangocairo::functions::show_layout(cr, &notice_layout);
+        }
+    }
+
+    fn draw(&self, da: &gtk::DrawingArea, cr: &Context) {
+        let iw = da.allocated_width().max(1);
+        let ih = da.allocated_height().max(1);
+        let vw = iw as f64;
+        let vh = ih as f64;
+        let mut s = self.inner.borrow_mut();
+
+        if s.blocks.is_empty() {
+            let (br, bg, bb) = parse_hex_rgb(&s.bg_hex);
+            cr.set_source_rgb(br, bg, bb);
+            let _ = cr.paint();
+            return;
+        }
+        self.repaginate(&mut s, vw, vh);
+        let pango_ctx = da.pango_context();
+        let margin = (s.margin_px as f64).min(vw * 0.22);
+
+        // Cache base background + Pango text in a Cairo ImageSurface so dragging,
+        // reading ruler motion, and highlight updates avoid re-running Pango layout.
+        let is_animating = s.anim_offset.abs() > 0.2 || s.anim_alpha < 0.995;
+        if is_animating {
+            self.draw_background_and_text(&s, cr, &pango_ctx, vw, vh, margin);
+        } else {
+            let key = Self::page_cache_hash(&s, iw, ih);
+            let cache_hit = s.page_cache.as_ref().map(|(k, _)| *k == key).unwrap_or(false);
+            if !cache_hit {
+                if let Ok(surf) = ImageSurface::create(Format::ARgb32, iw, ih) {
+                    if let Ok(scr) = Context::new(&surf) {
+                        self.draw_background_and_text(&s, &scr, &pango_ctx, vw, vh, margin);
+                    }
+                    s.page_cache = Some((key, surf));
+                }
+            }
+            if let Some((_, ref surf)) = s.page_cache {
+                let _ = cr.set_source_surface(surf, 0.0, 0.0);
+                let _ = cr.paint();
+            } else {
+                self.draw_background_and_text(&s, cr, &pango_ctx, vw, vh, margin);
+            }
+        }
+
+        // Dynamic overlays painted cleanly on top of the cached text surface
+        if s.paginated && s.dual_page {
+            let col_w = ((vw - margin * 3.0) * 0.5).max(160.0);
+            if let Some(p1) = s.pages.get(s.current_page) {
+                self.draw_page_slice(&s, cr, &pango_ctx, p1, margin, col_w, 0.0, false, true);
+            }
+            if let Some(p2) = s.pages.get(s.current_page + 1) {
+                self.draw_page_slice(&s, cr, &pango_ctx, p2, vw * 0.5 + margin * 0.5, col_w, 0.0, false, true);
+            }
+        } else {
+            let col_w = (vw - margin * 2.0).max(180.0).min(880.0);
+            let origin_x = (vw - col_w) * 0.5;
+            let y_shift = if s.paginated { 0.0 } else { -s.scroll_y };
+            if let Some(p) = s.pages.get(if s.paginated { s.current_page } else { 0 }) {
+                self.draw_page_slice(&s, cr, &pango_ctx, p, origin_x, col_w, y_shift, false, true);
             }
         }
 
@@ -1208,7 +1343,6 @@ use gtk::prelude::*;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::formats::{ensure_lazy_image_loaded, LazyImageData};
@@ -1376,20 +1510,19 @@ impl NativeImageView {
             s.loading = true;
             s.area.queue_draw();
         }
-        let slot = Arc::new(Mutex::new(None::<LazyImageData>));
-        let slot_bg = Arc::clone(&slot);
+        let (tx, rx) = async_channel::bounded::<LazyImageData>(1);
         thread::spawn(move || {
             ensure_lazy_image_loaded(&mut data);
-            *slot_bg.lock().unwrap() = Some(data);
+            let _ = tx.send_blocking(data);
         });
         let view_c = self.clone();
-        glib::timeout_add_local(std::time::Duration::from_millis(35), move || {
-            let Some(loaded) = slot.lock().unwrap().take() else { return glib::ControlFlow::Continue; };
-            let path = loaded.image_path.clone();
-            on_loaded(loaded);
-            view_c.inner.borrow_mut().loading = false;
-            view_c.show_path(idx, total, path);
-            glib::ControlFlow::Break
+        glib::spawn_future_local(async move {
+            if let Ok(loaded) = rx.recv().await {
+                let path = loaded.image_path.clone();
+                on_loaded(loaded);
+                view_c.inner.borrow_mut().loading = false;
+                view_c.show_path(idx, total, path);
+            }
         });
     }
 

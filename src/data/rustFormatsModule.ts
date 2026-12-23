@@ -1633,12 +1633,8 @@ pub fn ensure_pdf_page_loaded(page: &mut PdfPageData, pw_opt: Option<&str>, need
             }
             html_out = fs::read_to_string(&reflow_page).unwrap_or_default();
         }
-        if html_out.trim().is_empty() {
-            html_out = format!(
-                "<p>{}</p><img src='file://{}' style='max-width:100%'/>",
-                escape_html(&page.plain_text),
-                page.image_path.display()
-            );
+        if html_out.trim().is_empty() && !page.plain_text.trim().is_empty() {
+            html_out = format!("<p>{}</p>", escape_html(&page.plain_text));
         }
         page.reflow_html = html_out;
         page.reflow_loaded = true;

@@ -17,6 +17,7 @@ serde_json = "1.0"
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
 quick-xml = "0.31"
 regex = "1.10"
+async-channel = "2"
 
 [profile.release]
 opt-level = 3
@@ -169,6 +170,8 @@ pub struct ReaderSettings {
     pub android_po_dir: String,
     pub stardict_dir: String,
     pub translate_lang: String,
+    pub enable_translate: bool,
+    pub enable_ai: bool,
     pub active_ai_provider_id: String,
     pub ai_providers: Vec<AiProviderConfig>,
     pub tap_zones: Vec<String>,
@@ -227,6 +230,8 @@ impl Default for ReaderSettings {
             android_po_dir: "Apps/Books/.Moon+/Cache".to_string(),
             stardict_dir: "/usr/share/stardict/dic".to_string(),
             translate_lang: "en".to_string(),
+            enable_translate: false,
+            enable_ai: false,
             active_ai_provider_id: "ollama-local".to_string(),
             ai_providers: vec![AiProviderConfig::default()],
             tap_zones: default_tap_zones(),
@@ -490,6 +495,31 @@ pub fn load_secret_from_keyring(key_name: &str) -> Option<String> {
             cache.insert(key_name.to_string(), s.clone());
         }
         Some(s)
+    }
+}
+
+pub fn clear_secret_in_keyring(key_name: &str) {
+    if let Ok(mut cache) = secret_cache().lock() {
+        cache.remove(key_name);
+    }
+    if !keyring_available() {
+        return;
+    }
+    let _ = Command::new("secret-tool")
+        .args(["clear", "service", "mint-moon-reader", "key", key_name])
+        .output();
+}
+
+pub fn ai_provider_endpoint_label(provider: &AiProviderConfig) -> String {
+    let custom = provider.api_url.trim();
+    if !custom.is_empty() {
+        return custom.to_string();
+    }
+    match provider.kind.as_str() {
+        "gemini" => "https://generativelanguage.googleapis.com/v1beta/models".to_string(),
+        "anthropic" => "https://api.anthropic.com/v1/messages".to_string(),
+        "ollama" => "http://127.0.0.1:11434/api/chat (local)".to_string(),
+        _ => "https://api.openai.com/v1/chat/completions".to_string(),
     }
 }
 

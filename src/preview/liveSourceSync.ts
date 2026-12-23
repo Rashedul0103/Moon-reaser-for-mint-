@@ -372,6 +372,8 @@ export function extractLivePreviewSpec(project: DebProject): LivePreviewSpec {
   const statusShowBattery = parseRustBoolField(defBlock, 'status_show_battery') ?? true;
   const statusShowTime = parseRustBoolField(defBlock, 'status_show_time') ?? true;
   const readingRuler = parseRustBoolField(defBlock, 'reading_ruler') ?? false;
+  const enableTranslate = parseRustBoolField(defBlock, 'enable_translate') ?? false;
+  const enableAi = parseRustBoolField(defBlock, 'enable_ai') ?? false;
   const rawArticleCols = parseRustIntField(defBlock, 'pdf_article_cols') ?? 0;
   const pdfArticleCols: 0 | 2 | 3 = rawArticleCols === 2 || rawArticleCols === 3 ? rawArticleCols : 0;
 
@@ -420,6 +422,8 @@ export function extractLivePreviewSpec(project: DebProject): LivePreviewSpec {
     dualPageSpread: dualPage,
     dropCaps,
     readingRuler,
+    enableTranslate,
+    enableAi,
     pdfArticleCols,
     tapZones,
     showTitleInStatus: statusShowTitle,

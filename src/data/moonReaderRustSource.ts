@@ -32,8 +32,9 @@ use formats::{
     OpdsEntry, PdfPageData, SinglePageAnnots, TocEntry,
 };
 use library::{
-    apply_eye_care_hex, book_id_for_path, books_download_dir, cache_dir, content_fingerprint,
-    default_tap_zones, now_millis, now_secs, prune_old_cache, quotes_dir, read_system_battery_label,
+    ai_provider_endpoint_label, apply_eye_care_hex, book_id_for_path, books_download_dir,
+    cache_dir, clear_secret_in_keyring, content_fingerprint, default_tap_zones, keyring_available,
+    now_millis, now_secs, prune_old_cache, quotes_dir, read_system_battery_label,
     resolve_theme_rgb, AiProviderConfig, BookEntry, Bookmark, Highlight, InkStroke,
     LibraryStore, PdfShape, ReplaceRule, TtsRegexRule, THEMES,
 };
@@ -95,6 +96,7 @@ struct AppState {
     search_term: String,
     pending_sel: Option<PendingSelection>,
     last_sel_anchor: (f64, f64),
+    info_req_gen: u64,
     hud_visible: bool,
     sidebar_was_open: bool,
     updating_scrubber: bool,
@@ -775,6 +777,7 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
         search_term: String::new(),
         pending_sel: None,
         last_sel_anchor: (360.0, 220.0),
+        info_req_gen: 0,
         hud_visible: true,
         sidebar_was_open: false,
         updating_scrubber: false,
@@ -1088,24 +1091,23 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
                 (r, p, s.store.clone())
             };
             let _ = po_dir;
-            let slot = Arc::new(Mutex::new(None::<(LibraryStore, Result<String, String>)>));
-            let slot_bg = Arc::clone(&slot);
+            let (tx, rx) = async_channel::bounded::<(LibraryStore, Result<String, String>)>(1);
             std::thread::spawn(move || {
                 let mut s_mut = store_snap;
                 let res = sync_with_rclone(&remote, &mut s_mut);
-                *slot_bg.lock().unwrap() = Some((s_mut, res));
+                let _ = tx.send_blocking((s_mut, res));
             });
             let st_ui = Rc::clone(&st);
-            glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
-                let Some((synced, res)) = slot.lock().unwrap().take() else { return glib::ControlFlow::Continue; };
-                match res {
-                    Ok(m) => {
-                        { let mut s = st_ui.borrow_mut(); s.store.merge_from(&synced); s.store.save(); s.sync_status_lbl.set_text(&m); }
-                        refresh_shelf(&st_ui);
+            glib::spawn_future_local(async move {
+                if let Ok((synced, res)) = rx.recv().await {
+                    match res {
+                        Ok(m) => {
+                            { let mut s = st_ui.borrow_mut(); s.store.merge_from(&synced); s.store.save(); s.sync_status_lbl.set_text(&m); }
+                            refresh_shelf(&st_ui);
+                        }
+                        Err(e) => st_ui.borrow().sync_status_lbl.set_text(&e),
                     }
-                    Err(e) => st_ui.borrow().sync_status_lbl.set_text(&e),
                 }
-                glib::ControlFlow::Break
             });
         });
     }
@@ -1123,24 +1125,23 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
                 s.sync_status_lbl.set_text("Syncing WebDAV in background...");
                 s.store.clone()
             };
-            let slot = Arc::new(Mutex::new(None::<(LibraryStore, Result<String, String>)>));
-            let slot_bg = Arc::clone(&slot);
+            let (tx, rx) = async_channel::bounded::<(LibraryStore, Result<String, String>)>(1);
             std::thread::spawn(move || {
                 let mut s_mut = store_snap;
                 let res = sync_with_webdav(&mut s_mut);
-                *slot_bg.lock().unwrap() = Some((s_mut, res));
+                let _ = tx.send_blocking((s_mut, res));
             });
             let st_ui = Rc::clone(&st);
-            glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
-                let Some((synced, res)) = slot.lock().unwrap().take() else { return glib::ControlFlow::Continue; };
-                match res {
-                    Ok(m) => {
-                        { let mut s = st_ui.borrow_mut(); s.store.merge_from(&synced); s.store.save(); s.sync_status_lbl.set_text(&m); }
-                        refresh_shelf(&st_ui);
+            glib::spawn_future_local(async move {
+                if let Ok((synced, res)) = rx.recv().await {
+                    match res {
+                        Ok(m) => {
+                            { let mut s = st_ui.borrow_mut(); s.store.merge_from(&synced); s.store.save(); s.sync_status_lbl.set_text(&m); }
+                            refresh_shelf(&st_ui);
+                        }
+                        Err(e) => st_ui.borrow().sync_status_lbl.set_text(&e),
                     }
-                    Err(e) => st_ui.borrow().sync_status_lbl.set_text(&e),
                 }
-                glib::ControlFlow::Break
             });
         });
     }
@@ -1153,16 +1154,15 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
                 s.sync_status_lbl.set_text("Listing WebDAV folder...");
                 (s.webdav_url_entry.text().trim().to_string(), s.webdav_user_entry.text().trim().to_string(), s.webdav_pass_entry.text().to_string())
             };
-            let slot = Arc::new(Mutex::new(None::<Result<Vec<sync::WebDavItem>, String>>));
-            let slot_bg = Arc::clone(&slot);
+            let (tx, rx) = async_channel::bounded::<Result<Vec<sync::WebDavItem>, String>>(1);
             let url_bg = url.clone();
             std::thread::spawn(move || {
-                *slot_bg.lock().unwrap() = Some(webdav_propfind(&url_bg, &user, &pass));
+                let _ = tx.send_blocking(webdav_propfind(&url_bg, &user, &pass));
             });
             let st_ui = Rc::clone(&st);
             let browse_ref = browse_btn_self.clone();
-            glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
-                let Some(res) = slot.lock().unwrap().take() else { return glib::ControlFlow::Continue; };
+            glib::spawn_future_local(async move {
+                let Ok(res) = rx.recv().await else { return; };
                 let list = st_ui.borrow().webdav_list.clone();
                 for c in list.children() { list.remove(&c); }
                 match res {
@@ -1206,7 +1206,6 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
                     Err(e) => { st_ui.borrow().sync_status_lbl.set_text(&e); }
                 }
                 list.show_all();
-                glib::ControlFlow::Break
             });
         });
     }
@@ -1256,24 +1255,23 @@ fn build_and_present(app: &gtk::Application, initial_file: Option<PathBuf>) {
                 s.sync_status_lbl.set_text("Syncing folder in background...");
                 (f, s.store.clone())
             };
-            let slot = Arc::new(Mutex::new(None::<(LibraryStore, Result<String, String>)>));
-            let slot_bg = Arc::clone(&slot);
+            let (tx, rx) = async_channel::bounded::<(LibraryStore, Result<String, String>)>(1);
             std::thread::spawn(move || {
                 let mut s_mut = store_snap;
                 let res = sync_with_local_folder(Path::new(&folder), &mut s_mut);
-                *slot_bg.lock().unwrap() = Some((s_mut, res));
+                let _ = tx.send_blocking((s_mut, res));
             });
             let st_ui = Rc::clone(&st);
-            glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
-                let Some((synced, res)) = slot.lock().unwrap().take() else { return glib::ControlFlow::Continue; };
-                match res {
-                    Ok(m) => {
-                        { let mut s = st_ui.borrow_mut(); s.store.merge_from(&synced); s.store.save(); s.sync_status_lbl.set_text(&m); }
-                        refresh_shelf(&st_ui);
+            glib::spawn_future_local(async move {
+                if let Ok((synced, res)) = rx.recv().await {
+                    match res {
+                        Ok(m) => {
+                            { let mut s = st_ui.borrow_mut(); s.store.merge_from(&synced); s.store.save(); s.sync_status_lbl.set_text(&m); }
+                            refresh_shelf(&st_ui);
+                        }
+                        Err(e) => st_ui.borrow().sync_status_lbl.set_text(&e),
                     }
-                    Err(e) => st_ui.borrow().sync_status_lbl.set_text(&e),
                 }
-                glib::ControlFlow::Break
             });
         });
     }
@@ -1962,6 +1960,8 @@ fn build_visual_options_popover(state: &Rc<RefCell<AppState>>) -> gtk::Popover {
     { let st = Rc::clone(state); add_chk(&mut row, "Two-Page Open Book Spread", settings.dual_page, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.dual_page = v; s.store.save(); } apply_live_settings(&st); })); }
     { let st = Rc::clone(state); add_chk(&mut row, "Book Drop-Caps & First-Line Indent", settings.drop_caps, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.drop_caps = v; s.store.save(); } apply_live_settings(&st); })); }
     { let st = Rc::clone(state); add_chk(&mut row, "Reading Ruler Spotlight", settings.reading_ruler, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.reading_ruler = v; s.store.save(); } apply_live_settings(&st); })); }
+    { let st = Rc::clone(state); add_chk(&mut row, "Enable Online Translate (Google Translate API)", settings.enable_translate, Box::new(move |v| { let mut s = st.borrow_mut(); s.store.settings.enable_translate = v; s.store.save(); })); }
+    { let st = Rc::clone(state); add_chk(&mut row, "Enable AI Dictionary (Configured Endpoint)", settings.enable_ai, Box::new(move |v| { let mut s = st.borrow_mut(); s.store.settings.enable_ai = v; s.store.save(); })); }
     { let st = Rc::clone(state); add_chk(&mut row, "Status: Show Mini Bar", settings.show_status_bar, Box::new(move |v| { let mut s = st.borrow_mut(); s.status_bar.set_visible(v); s.store.settings.show_status_bar = v; s.store.save(); })); }
     { let st = Rc::clone(state); add_chk(&mut row, "Status Widget: Title + Chapter", settings.status_show_title, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.status_show_title = v; s.store.save(); } update_custom_status_bar(&st); })); }
     { let st = Rc::clone(state); add_chk(&mut row, "Status Widget: Battery % + ETA", settings.status_show_battery, Box::new(move |v| { { let mut s = st.borrow_mut(); s.store.settings.status_show_battery = v; s.store.settings.status_show_eta = v; s.store.save(); } update_custom_status_bar(&st); })); }
@@ -2225,6 +2225,42 @@ fn open_ai_providers_dialog(state: &Rc<RefCell<AppState>>) {
     let area = dlg.content_area();
     area.set_border_width(12);
 
+    let (init_ai, init_tr) = {
+        let s = state.borrow();
+        (s.store.settings.enable_ai, s.store.settings.enable_translate)
+    };
+    let ai_opt_chk = gtk::CheckButton::with_label("Enable AI Dictionary (sends selected text to active endpoint below)");
+    ai_opt_chk.set_active(init_ai);
+    {
+        let st = Rc::clone(state);
+        ai_opt_chk.connect_toggled(move |b| {
+            let mut s = st.borrow_mut();
+            s.store.settings.enable_ai = b.is_active();
+            s.store.save();
+        });
+    }
+    let tr_opt_chk = gtk::CheckButton::with_label("Enable Online Translate (sends selected text to translate.googleapis.com)");
+    tr_opt_chk.set_active(init_tr);
+    {
+        let st = Rc::clone(state);
+        tr_opt_chk.connect_toggled(move |b| {
+            let mut s = st.borrow_mut();
+            s.store.settings.enable_translate = b.is_active();
+            s.store.save();
+        });
+    }
+    let kr_msg = if keyring_available() {
+        "System Keyring (libsecret): Active — API keys are stored in the OS keyring and scrubbed from library.json."
+    } else {
+        "System Keyring (libsecret) unavailable — install libsecret-tools. Fallback uses 0600 local JSON."
+    };
+    let kr_lbl = gtk::Label::new(Some(kr_msg));
+    kr_lbl.set_xalign(0.0);
+    kr_lbl.set_line_wrap(true);
+    area.pack_start(&ai_opt_chk, false, false, 2);
+    area.pack_start(&tr_opt_chk, false, false, 2);
+    area.pack_start(&kr_lbl, false, false, 4);
+
     let list_box = gtk::ListBox::new();
     let sc = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
     sc.set_vexpand(true); sc.add(&list_box);
@@ -2240,7 +2276,7 @@ fn open_ai_providers_dialog(state: &Rc<RefCell<AppState>>) {
     kind_c.set_active_id(Some("gemini"));
     let url_e = gtk::Entry::new(); url_e.set_placeholder_text(Some("API URL (leave blank for official default)"));
     let model_e = gtk::Entry::new(); model_e.set_text("gemini-2.5-flash");
-    let key_e = gtk::Entry::new(); key_e.set_visibility(false); key_e.set_placeholder_text(Some("API Key (stored via Keyring or 0600 JSON)"));
+    let key_e = gtk::Entry::new(); key_e.set_visibility(false); key_e.set_placeholder_text(Some(if keyring_available() { "API Key (stored in libsecret keyring)" } else { "API Key (0600 JSON fallback)" }));
     let add_b = gtk::Button::with_label("Add & Activate API Profile");
 
     form.attach(&gtk::Label::new(Some("Name:")), 0, 0, 1, 1); form.attach(&name_e, 1, 0, 1, 1);
@@ -2305,6 +2341,7 @@ fn populate_ai_providers_list(lb: &gtk::ListBox, state: &Rc<RefCell<AppState>>) 
         {
             let st2 = Rc::clone(state); let lb2 = lb.clone(); let pid = p.id.clone();
             del_b.connect_clicked(move |_| {
+                clear_secret_in_keyring(&format!("ai_{}", pid));
                 { let mut s = st2.borrow_mut(); if s.store.settings.ai_providers.len() > 1 { s.store.settings.ai_providers.retain(|x| x.id != pid); } s.store.save(); }
                 populate_ai_providers_list(&lb2, &st2);
             });
@@ -2452,8 +2489,7 @@ fn trigger_async_close_sync_hint(state: &Rc<RefCell<AppState>>, book: BookEntry)
     if store_snap.settings.webdav_url.trim().is_empty() && store_snap.settings.sync_folder.trim().is_empty() {
         return;
     }
-    let done = Arc::new(Mutex::new(None::<Result<String, String>>));
-    let done_bg = Arc::clone(&done);
+    let (tx, rx) = async_channel::bounded::<Result<String, String>>(1);
     std::thread::spawn(move || {
         let mut s_mut = store_snap;
         let res = if !s_mut.settings.webdav_url.trim().is_empty() {
@@ -2463,19 +2499,17 @@ fn trigger_async_close_sync_hint(state: &Rc<RefCell<AppState>>, book: BookEntry)
             sync_with_local_folder(&folder, &mut s_mut)
         };
         let _ = book;
-        *done_bg.lock().unwrap() = Some(res);
+        let _ = tx.send_blocking(res);
     });
     let st = Rc::clone(state);
-    glib::timeout_add_local(std::time::Duration::from_millis(350), move || {
-        if let Some(res) = done.lock().unwrap().take() {
+    glib::spawn_future_local(async move {
+        if let Ok(res) = rx.recv().await {
             let txt = match res {
                 Ok(m) => format!("Auto-sync on close: {}", m),
                 Err(e) => format!("Auto-sync on close failed: {}", e),
             };
             st.borrow().sync_status_lbl.set_text(&txt);
-            return glib::ControlFlow::Break;
         }
-        glib::ControlFlow::Continue
     });
 }
 
@@ -2623,14 +2657,13 @@ fn load_opds_catalog(state: &Rc<RefCell<AppState>>) {
         list_box.add(&gtk::Label::new(Some("Fetching OPDS catalog...")));
         list_box.show_all();
     }
-    let slot = Arc::new(Mutex::new(None::<Result<Vec<OpdsEntry>, String>>));
-    let slot_bg = Arc::clone(&slot);
+    let (tx, rx) = async_channel::bounded::<Result<Vec<OpdsEntry>, String>>(1);
     std::thread::spawn(move || {
-        *slot_bg.lock().unwrap() = Some(fetch_opds_feed(&url));
+        let _ = tx.send_blocking(fetch_opds_feed(&url));
     });
     let st_ui = Rc::clone(state);
-    glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
-        let Some(res) = slot.lock().unwrap().take() else { return glib::ControlFlow::Continue; };
+    glib::spawn_future_local(async move {
+        let Ok(res) = rx.recv().await else { return; };
         let list_box = st_ui.borrow().opds_list.clone();
         for c in list_box.children() { list_box.remove(&c); }
         let entries = match res {
@@ -2638,7 +2671,7 @@ fn load_opds_catalog(state: &Rc<RefCell<AppState>>) {
             Err(err) => {
                 list_box.add(&gtk::Label::new(Some(&err)));
                 list_box.show_all();
-                return glib::ControlFlow::Break;
+                return;
             }
         };
         st_ui.borrow_mut().opds_entries = entries.clone();
@@ -2655,21 +2688,20 @@ fn load_opds_catalog(state: &Rc<RefCell<AppState>>) {
                 if is_acq {
                     btn.set_sensitive(false);
                     btn.set_label("Downloading...");
-                    let dl_slot = Arc::new(Mutex::new(None::<Result<PathBuf, String>>));
-                    let dl_bg = Arc::clone(&dl_slot);
+                    let (dl_tx, dl_rx) = async_channel::bounded::<Result<PathBuf, String>>(1);
                     let link_c = link.clone();
                     let title_c = title.clone();
                     std::thread::spawn(move || {
-                        *dl_bg.lock().unwrap() = Some(download_opds_epub(&link_c, &title_c, &books_download_dir()));
+                        let _ = dl_tx.send_blocking(download_opds_epub(&link_c, &title_c, &books_download_dir()));
                     });
                     let st_dl = Rc::clone(&st);
                     let btn_c = btn.clone();
-                    glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
-                        let Some(res) = dl_slot.lock().unwrap().take() else { return glib::ControlFlow::Continue; };
-                        btn_c.set_sensitive(true);
-                        btn_c.set_label("Download & Read");
-                        if let Ok(local_epub) = res { open_book_path(&st_dl, &local_epub); }
-                        glib::ControlFlow::Break
+                    glib::spawn_future_local(async move {
+                        if let Ok(res) = dl_rx.recv().await {
+                            btn_c.set_sensitive(true);
+                            btn_c.set_label("Download & Read");
+                            if let Ok(local_epub) = res { open_book_path(&st_dl, &local_epub); }
+                        }
                     });
                 } else {
                     st.borrow().opds_url_entry.set_text(&link);
@@ -2679,7 +2711,6 @@ fn load_opds_catalog(state: &Rc<RefCell<AppState>>) {
             row_box.pack_end(&action_btn, false, false, 0); list_box.add(&row_box);
         }
         list_box.show_all();
-        glib::ControlFlow::Break
     });
 }
 
@@ -2773,22 +2804,18 @@ fn open_book_with_pw(state: &Rc<RefCell<AppState>>, path: &Path, pw_opt: Option<
 
     let path_bg = path.to_path_buf();
     let pw_bg = pw_opt.clone();
-    let slot = Arc::new(Mutex::new(None::<Result<LoadedBook, String>>));
-    let slot_w = Arc::clone(&slot);
+    let (tx, rx) = async_channel::bounded::<Result<LoadedBook, String>>(1);
     std::thread::spawn(move || {
-        let res = load_book(&path_bg, pw_bg.as_deref());
-        *slot_w.lock().unwrap() = Some(res);
+        let _ = tx.send_blocking(load_book(&path_bg, pw_bg.as_deref()));
     });
 
     let st = Rc::clone(state);
     let path_ui = path.to_path_buf();
     let pw_ui = pw_opt;
-    glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
-        let Some(res) = slot.lock().unwrap().take() else {
-            return glib::ControlFlow::Continue;
-        };
-        finish_open_book(&st, &path_ui, pw_ui.clone(), res);
-        glib::ControlFlow::Break
+    glib::spawn_future_local(async move {
+        if let Ok(res) = rx.recv().await {
+            finish_open_book(&st, &path_ui, pw_ui, res);
+        }
     });
 }
 
@@ -2998,17 +3025,13 @@ fn check_open_cloud_prompt(state: &Rc<RefCell<AppState>>, book: BookEntry) {
     if store_snap.settings.webdav_url.trim().is_empty() && store_snap.settings.sync_folder.trim().is_empty() {
         return;
     }
-    let res_slot = Arc::new(Mutex::new(None::<Option<(u64, usize, usize, Option<u8>, String)>>));
-    let res_bg = Arc::clone(&res_slot);
+    let (tx, rx) = async_channel::bounded::<Option<(u64, usize, usize, Option<u8>, String)>>(1);
     std::thread::spawn(move || {
-        let found = check_cloud_po_for_book(&store_snap, &book);
-        *res_bg.lock().unwrap() = Some(found);
+        let _ = tx.send_blocking(check_cloud_po_for_book(&store_snap, &book));
     });
     let st = Rc::clone(state);
-    glib::timeout_add_local(std::time::Duration::from_millis(300), move || {
-        let Some(found_opt) = res_slot.lock().unwrap().take() else {
-            return glib::ControlFlow::Continue;
-        };
+    glib::spawn_future_local(async move {
+        let Ok(found_opt) = rx.recv().await else { return; };
         if let Some((r_ms, r_chap, r_off, r_pct, src)) = found_opt {
             let win = st.borrow().window.clone();
             let dlg = gtk::MessageDialog::new(Some(&win), gtk::DialogFlags::MODAL, gtk::MessageType::Question, gtk::ButtonsType::YesNo, "Newer Cloud Position Found");
@@ -3032,7 +3055,6 @@ fn check_open_cloud_prompt(state: &Rc<RefCell<AppState>>, book: BookEntry) {
                 load_chapter(&st, r_chap, true, "");
             }
         }
-        glib::ControlFlow::Break
     });
 }
 
@@ -3102,35 +3124,63 @@ fn prefetch_adjacent_lazy_image(state: &Rc<RefCell<AppState>>, cur_idx: usize) {
         (s.current_book_id.clone(), job)
     };
     let Some((ni, mut img)) = next_job else { return; };
-    let slot = Arc::new(Mutex::new(None::<LazyImageData>));
-    let slot_bg = Arc::clone(&slot);
+    let (tx, rx) = async_channel::bounded::<LazyImageData>(1);
     std::thread::spawn(move || {
         ensure_lazy_image_loaded(&mut img);
-        *slot_bg.lock().unwrap() = Some(img);
+        let _ = tx.send_blocking(img);
     });
     let st_ui = Rc::clone(state);
-    glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
-        let Some(loaded) = slot.lock().unwrap().take() else {
-            return glib::ControlFlow::Continue;
-        };
-        let mut s = st_ui.borrow_mut();
-        if s.current_book_id == book_id && ni < s.chapters.len() && matches!(s.chapters[ni].content, ChapterContent::LazyImage(_)) {
-            s.chapters[ni].content = ChapterContent::LazyImage(loaded);
+    glib::spawn_future_local(async move {
+        if let Ok(loaded) = rx.recv().await {
+            let mut s = st_ui.borrow_mut();
+            if s.current_book_id == book_id && ni < s.chapters.len() && matches!(s.chapters[ni].content, ChapterContent::LazyImage(_)) {
+                s.chapters[ni].content = ChapterContent::LazyImage(loaded);
+            }
         }
-        glib::ControlFlow::Break
     });
 }
 
 fn plain_text_to_simple_html(txt: &str) -> String {
     let mut out = String::new();
-    for para in txt.split("\\n\\n") {
-        let trimmed = para.trim();
-        if trimmed.is_empty() { continue; }
-        let esc = trimmed
+    let normalized = txt.replace("\\r\\n", "\\n");
+    // De-hyphenate wrapped line ends common in PDF text extraction (e.g. "inter-\\nnational")
+    let mut dehyph = String::with_capacity(normalized.len());
+    let mut chars = normalized.chars().peekable();
+    let mut prev_alpha = false;
+    while let Some(ch) = chars.next() {
+        if ch == '-' && prev_alpha {
+            let mut look = chars.clone();
+            if look.next() == Some('\\n') {
+                while let Some(&sp) = look.peek() {
+                    if sp == ' ' || sp == '\\t' { look.next(); } else { break; }
+                }
+                if let Some(&next_ch) = look.peek() {
+                    if next_ch.is_lowercase() {
+                        chars.next();
+                        while let Some(&sp) = chars.peek() {
+                            if sp == ' ' || sp == '\\t' { chars.next(); } else { break; }
+                        }
+                        prev_alpha = false;
+                        continue;
+                    }
+                }
+            }
+        }
+        prev_alpha = ch.is_alphabetic();
+        dehyph.push(ch);
+    }
+    for para in dehyph.split("\\n\\n") {
+        let joined = para
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if joined.is_empty() { continue; }
+        let esc = joined
             .replace('&', "&amp;")
             .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('\\n', " ");
+            .replace('>', "&gt;");
         out.push_str(&format!("<p>{}</p>", esc));
     }
     out
@@ -3270,17 +3320,14 @@ fn load_chapter_at(
     schedule_save(state);
 
     if let Some((seq, mut page_data, pw_opt, init_off, search_term)) = pdf_reflow_job {
-        let slot = Arc::new(Mutex::new(None::<(PdfPageData, SinglePageAnnots)>));
-        let slot_bg = Arc::clone(&slot);
+        let (tx, rx) = async_channel::bounded::<(PdfPageData, SinglePageAnnots)>(1);
         std::thread::spawn(move || {
             let annots = ensure_pdf_page_loaded(&mut page_data, pw_opt.as_deref(), true);
-            *slot_bg.lock().unwrap() = Some((page_data, annots));
+            let _ = tx.send_blocking((page_data, annots));
         });
         let st_ui = Rc::clone(state);
-        glib::timeout_add_local(std::time::Duration::from_millis(40), move || {
-            let Some((loaded_page, annots)) = slot.lock().unwrap().take() else {
-                return glib::ControlFlow::Continue;
-            };
+        glib::spawn_future_local(async move {
+            let Ok((loaded_page, annots)) = rx.recv().await else { return; };
             let added = {
                 let mut s = st_ui.borrow_mut();
                 let bid = s.current_book_id.clone();
@@ -3309,7 +3356,6 @@ fn load_chapter_at(
             };
             if added { refresh_highlights(&st_ui); }
             update_custom_status_bar(&st_ui);
-            glib::ControlFlow::Break
         });
         return;
     }
@@ -3695,64 +3741,88 @@ fn lookup_selected_word(state: &Rc<RefCell<AppState>>) {
 }
 
 fn translate_selected_text(state: &Rc<RefCell<AppState>>) {
-    let (txt, lang) = {
-        let s = state.borrow();
-        s.status_label.set_text("Translating selection...");
-        (s.pending_sel.as_ref().map(|p| p.text.clone()).unwrap_or_default(), s.store.settings.translate_lang.clone())
+    let (txt, lang, enabled, req_id) = {
+        let mut s = state.borrow_mut();
+        s.info_req_gen = s.info_req_gen.wrapping_add(1);
+        (
+            s.pending_sel.as_ref().map(|p| p.text.clone()).unwrap_or_default(),
+            s.store.settings.translate_lang.clone(),
+            s.store.settings.enable_translate,
+            s.info_req_gen,
+        )
     };
     if txt.trim().is_empty() { return; }
+    if !enabled {
+        show_info_bubble(
+            state,
+            "Online Translate Disabled (Opt-in)",
+            "Online Translate is off by default for privacy. Enable it in Aa Options or AI Settings to send selected text to https://translate.googleapis.com/translate_a/single.",
+            false,
+            true,
+        );
+        return;
+    }
+    state.borrow().status_label.set_text("Translating selection...");
     show_info_bubble(state, &format!("Translate ({})", lang), "Translating selection…", false, false);
-    let slot = Arc::new(Mutex::new(None::<Result<String, String>>));
-    let slot_bg = Arc::clone(&slot);
+    let (tx, rx) = async_channel::bounded::<Result<String, String>>(1);
     let lang_bg = lang.clone();
     std::thread::spawn(move || {
-        *slot_bg.lock().unwrap() = Some(translate_inline_online(&txt, &lang_bg));
+        let _ = tx.send_blocking(translate_inline_online(&txt, &lang_bg));
     });
     let st = Rc::clone(state);
-    glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
-        let Some(res) = slot.lock().unwrap().take() else { return glib::ControlFlow::Continue; };
-        let msg = res.unwrap_or_else(|e| e);
-        {
+    glib::spawn_future_local(async move {
+        if let Ok(res) = rx.recv().await {
+            let msg = res.unwrap_or_else(|e| e);
             let s = st.borrow();
-            s.status_label.set_text("Translation ready.");
-            s.info_title_lbl.set_text(&format!("Translate ({})", lang));
-            s.info_body_lbl.set_text(&msg);
+            if s.info_req_gen == req_id {
+                s.status_label.set_text("Translation ready.");
+                s.info_title_lbl.set_text(&format!("Translate ({})", lang));
+                s.info_body_lbl.set_text(&msg);
+            }
         }
-        glib::ControlFlow::Break
     });
 }
 
 fn ask_ai_on_selection(state: &Rc<RefCell<AppState>>) {
-    let (txt, prov_opt) = {
-        let s = state.borrow();
+    let (txt, prov_opt, enabled, req_id) = {
+        let mut s = state.borrow_mut();
+        s.info_req_gen = s.info_req_gen.wrapping_add(1);
         let txt = s.pending_sel.as_ref().map(|p| p.text.clone()).unwrap_or_default();
         let aid = &s.store.settings.active_ai_provider_id;
         let p = s.store.settings.ai_providers.iter().find(|x| &x.id == aid).or_else(|| s.store.settings.ai_providers.first()).cloned();
-        (txt, p)
+        (txt, p, s.store.settings.enable_ai, s.info_req_gen)
     };
     let Some(prov) = prov_opt else { return };
     if txt.trim().is_empty() { return; }
+    let endpoint = ai_provider_endpoint_label(&prov);
+    if !enabled {
+        let msg = format!(
+            "AI Dictionary is off by default for privacy. Enable it in Aa Options or AI Settings to send selected text to {} ({}). API keys are stored in the system keyring (libsecret) when available.",
+            prov.name, endpoint
+        );
+        show_info_bubble(state, "Ask AI Disabled (Opt-in)", &msg, false, true);
+        return;
+    }
 
     state.borrow().status_label.set_text(&format!("Asking {}...", prov.name));
-    show_info_bubble(state, &format!("Ask AI · {}", prov.name), "Thinking…", false, true);
+    show_info_bubble(state, &format!("Ask AI · {}", prov.name), &format!("Thinking… ({})", endpoint), false, true);
     let mode = if txt.split_whitespace().count() > 4 { "explain" } else { "define" };
     let prov_bg = prov.clone();
-    let slot = Arc::new(Mutex::new(None::<Result<String, String>>));
-    let slot_bg = Arc::clone(&slot);
+    let (tx, rx) = async_channel::bounded::<Result<String, String>>(1);
     std::thread::spawn(move || {
-        *slot_bg.lock().unwrap() = Some(query_ai_provider(&prov_bg, &txt, mode));
+        let _ = tx.send_blocking(query_ai_provider(&prov_bg, &txt, mode));
     });
     let st = Rc::clone(state);
-    glib::timeout_add_local(std::time::Duration::from_millis(90), move || {
-        let Some(res_raw) = slot.lock().unwrap().take() else { return glib::ControlFlow::Continue; };
-        let res = res_raw.unwrap_or_else(|e| e);
-        {
+    glib::spawn_future_local(async move {
+        if let Ok(res_raw) = rx.recv().await {
+            let res = res_raw.unwrap_or_else(|e| e);
             let s = st.borrow();
-            s.status_label.set_text("AI response ready.");
-            s.info_title_lbl.set_text(&format!("AI · {}", prov.name));
-            s.info_body_lbl.set_text(&res);
+            if s.info_req_gen == req_id {
+                s.status_label.set_text("AI response ready.");
+                s.info_title_lbl.set_text(&format!("AI · {}", prov.name));
+                s.info_body_lbl.set_text(&res);
+            }
         }
-        glib::ControlFlow::Break
     });
 }
 
@@ -3910,18 +3980,14 @@ fn find_next_chapter_in_book(state: &Rc<RefCell<AppState>>) {
     };
 
     if let Some((pdf_path, pw_opt, term, cur_idx, book_id)) = pdf_search_opt {
-        let slot = Arc::new(Mutex::new(None::<Option<usize>>));
-        let slot_bg = Arc::clone(&slot);
+        let (tx, rx) = async_channel::bounded::<Option<usize>>(1);
         let q_bg = term.clone();
         std::thread::spawn(move || {
-            let found = search_pdf_streaming(&pdf_path, pw_opt.as_deref(), &q_bg, cur_idx);
-            *slot_bg.lock().unwrap() = Some(found);
+            let _ = tx.send_blocking(search_pdf_streaming(&pdf_path, pw_opt.as_deref(), &q_bg, cur_idx));
         });
         let st_ui = Rc::clone(state);
-        glib::timeout_add_local(std::time::Duration::from_millis(60), move || {
-            let Some(found_opt) = slot.lock().unwrap().take() else {
-                return glib::ControlFlow::Continue;
-            };
+        glib::spawn_future_local(async move {
+            let Ok(found_opt) = rx.recv().await else { return; };
             let jump_to = {
                 let s = st_ui.borrow();
                 if s.current_book_id != book_id || s.search_term != term {
@@ -3936,7 +4002,6 @@ fn find_next_chapter_in_book(state: &Rc<RefCell<AppState>>) {
             if let Some(pg) = jump_to {
                 load_chapter(&st_ui, pg, false, "");
             }
-            glib::ControlFlow::Break
         });
         return;
     }
